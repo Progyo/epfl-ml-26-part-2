@@ -2,7 +2,7 @@
 [project]
 name = "NetworkTrafficForecast"
 version = "0.0.1"
-dependencies = []
+dependencies = ["numpy", "pandas", "pyarrow", "scipy", "networkx"]
 requires-python = ">=3.12"
 authors = [
   {name = "Nadim Adham", email = "nadham@ethz.ch"},
@@ -24,3 +24,7 @@ classifiers = [
 dev = [
 
 ]
+
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
