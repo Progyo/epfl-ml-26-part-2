@@ -3,16 +3,15 @@
 
 
 set -e
-mkdir -p data/ts26 data/zoo data/abilene data/geant
+mkdir -p data/isp data/abilene data/geant
 
-Z=https://zenodo.org/records/21945629/files
-for f in institutions.tar.gz outages.csv weekends_and_holidays.csv school_terms_and_exams_periods.csv europe_time_changes.csv; do
-  curl -fL -o data/ts26/$f "$Z/$f?download=1"
-done
-tar xzf data/ts26/institutions.tar.gz -C data/ts26
+# SWITCH + SURF real link loads and topologies (Hypnos paper, Röllin et al. 2024)
+I=https://zenodo.org/records/12580396/files
+for f in README.md SURF.tar.gz SwitchLAN.tar.gz; do curl -fL -o data/isp/$f "$I/$f?download=1"; done
+tar xzf data/isp/SURF.tar.gz -C data/isp
+tar xzf data/isp/SwitchLAN.tar.gz -C data/isp
 
-curl -fL -o data/zoo/Cesnet201006.gml https://raw.githubusercontent.com/mroughan/InternetTopologyZoo/master/gml/Cesnet201006.gml
-
+# Abilene + GEANT real traffic matrices and topologies (SNDlib)
 S=https://sndlib.put.poznan.pl/download
 curl -fL -o data/abilene/tm.tgz $S/directed-abilene-zhang-5min-over-6months-ALL.tgz
 curl -fL -o data/geant/tm.tgz $S/directed-geant-uhlig-15min-over-4months-ALL.tgz

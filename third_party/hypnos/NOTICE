@@ -1,0 +1,8 @@
+Hypnos: link sleeping for ISP networks
+Source:  https://github.com/nsg-ethz/hypnos
+Commit:  087acb327203fdf9b9afc0b22002bdeb17c22f41 (2024-06-28)
+Authors: Lukas Röllin, Romain Jacob, Laurent Vanbever (ETH Zurich, Networked Systems Group)
+Paper:   L. Röllin, R. Jacob, L. Vanbever. "A Sleep Study for ISP Networks: Evaluating Link Sleeping
+         on Real World Data". HotCarbon '24; ACM SIGENERGY Energy Informatics Review, 2024.
+         https://doi.org/10.1145/3727200.3727209
+Data:    https://doi.org/10.5281/zenodo.12580396 (CC-BY-4.0)
