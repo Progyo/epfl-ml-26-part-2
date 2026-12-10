@@ -24,32 +24,7 @@ class ForecastingModel(ABC):
         defined by the granularity of each time step in the training data.
         """
 
-        # self.matrix_width = matrix_width
-        # """
-        # The width of the matrix (Are square).
-        # """
-
         self.graph : Graph | None = None
-
-
-
-    # def _to_array(self, data:NetworkData, last_n:int=None):
-    #     """
-    #     Process the input so that it is in a format that the
-    #     model can work with.
-    #     """
-    #     entries = len(data.loads.index)
-    #     if last_n and entries <= last_n:
-    #         raise ValueError(f'Not enough context. Expected {last_n} but got {entries}')
-
-    #     return np.array()
-
-    # def _to_network_data(self, array:np.ndarray, state:NetworkData):
-    #     """
-    #     Process the output so that its in the same format
-    #     as the input data.
-    #     """
-    #     return NetworkData()
 
     @abstractmethod
     def _predict(self, context: np.ndarray) -> np.ndarray:
@@ -61,7 +36,6 @@ class ForecastingModel(ABC):
         Predict the next network state(s). This is used to feed
         the link sleep model.
         """
-        # return self._to_network_data(self._predict(self._to_array(state,last_n=self.context_length)), state)
 
         if context.shape[1] < self.context_length:
             raise ValueError(f"Need {self.context_length} steps of context, got {context.shape[1]}.")
@@ -76,8 +50,6 @@ class ForecastingModel(ABC):
 
     @abstractmethod
     def _train(self, train: np.ndarray, val: np.ndarray) -> None:        
-        # assert train.shape == (self.context_length, self.matrix_width, self.matrix_width), f'Invalid dimensions for training matrix got {train.shape}. Expected {(self.context_length, self.matrix_width, self.matrix_width)}'
-        # assert val.shape == (self.context_length, self.matrix_width, self.matrix_width), f'Invalid dimensions for validation matrix got {train.shape}. Expected {(self.context_length, self.matrix_width, self.matrix_width)}'
         pass
 
     
@@ -85,7 +57,6 @@ class ForecastingModel(ABC):
         """
         Train the model on the network data.
         """
-        # self._train(self._to_array(train), self._to_array(val))
 
         for split in (train, val):
             if len(split) < self.context_length + self.steps:
@@ -111,7 +82,7 @@ class SleepModel(ABC):
         self.forecasting_model : ForecastingModel|None = forecasting_model
 
     @abstractmethod
-    def decide(self, state: NetworkData, off:set[str]) -> set[str]:
+    def decide(self, state: NetworkData, t: int, off: set[str]) -> set[str]:
         """
         Return all the links that should sleep in the next step.
         """

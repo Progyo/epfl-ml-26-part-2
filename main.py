@@ -2,6 +2,7 @@
 from ntf.data.dataset import NetworkData
 from ntf.data.isp import calendar_features, load_surf, load_switch
 from ntf.data.loader import clean
+from ntf.data.traffic_matrix import estimate_traffic_matrix
 
 TRAIN_FRAC = 0.7  # gap-fill profiles use only this first part of the time axis
 STEPS_PER_WEEK = 7 * 24 * 12
@@ -30,4 +31,5 @@ for name, cfg in NETWORKS.items():
     loads, _ = clean(raw, raw.index[int(TRAIN_FRAC * len(raw))], STEPS_PER_WEEK)
 
     calendar = calendar_features(loads.index, cfg["tz"], cfg["holidays"], cfg["phases"])
-    NetworkData(loads, raw.isna(), links, calendar).save(f"data/isp/{name}")
+    od = estimate_traffic_matrix(loads, links)  # tomogravity per step, as Hypnos: tens of minutes per network
+    NetworkData(loads, raw.isna(), links, calendar, od).save(f"data/isp/{name}")

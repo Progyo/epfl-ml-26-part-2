@@ -3,6 +3,7 @@ import numpy as np
 import pandas as pd
 
 from ntf.data.dataset import NetworkData
+from ntf.data.traffic_matrix import node_order
 
 @dataclass(frozen=True)
 class Graph:
@@ -42,9 +43,9 @@ class Graph:
 def to_link_matrix(data: NetworkData) -> tuple[np.ndarray, Graph]:
     links = data.links
 
-    # Nodes are the union between sources and destinations
-    nodes = sorted(set(links.src) | set(links.dst))
-    
+    # Nodes are the union between sources and destinations, in the same order as the traffic matrix
+    nodes = node_order(links)
+
     index = {name: k for k, name in enumerate(nodes)}
     i, j = links.src.map(index).to_numpy(), links.dst.map(index).to_numpy()
     values = np.zeros((len(data.loads), len(nodes), len(nodes)))
@@ -55,6 +56,16 @@ def to_link_matrix(data: NetworkData) -> tuple[np.ndarray, Graph]:
     mask[i, j] = True
 
     return values, Graph(nodes, mask | mask.T, True)
+
+def to_od_matrix(data: NetworkData) -> tuple[np.ndarray, Graph]:
+    """The traffic matrix `data.od` as a (T, N, N) array, with the router graph from `data.links`."""
+    links = data.links
+    nodes = node_order(links)
+    index = {name: k for k, name in enumerate(nodes)}
+    i, j = links.src.map(index).to_numpy(), links.dst.map(index).to_numpy()
+    adjacency = np.zeros((len(nodes), len(nodes)), dtype=bool)
+    adjacency[i, j] = True
+    return data.od_matrix(nodes), Graph(nodes, adjacency | adjacency.T, False)
 
 def from_link_matrix(forecast: np.ndarray, data: NetworkData, graph: Graph) -> pd.DataFrame:
     links = data.links
