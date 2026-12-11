@@ -405,17 +405,6 @@ def _legend(th, height):
     return out
 
 
-if __name__ == "__main__":
-    import sys
-    from ntf.simulator.simulator import ISP, Simulator, abilene, isp
-    name, *start = sys.argv[1:] or ["abilene"]
-    print(f"Loading {name.upper()} from this computer (SURF takes about 10 s) ...", flush=True)
-    if name.lower() == "abilene":
-        show(Simulator(**abilene()))
-    else:
-        show(Simulator(**isp(ISP / name.upper(), *start)), title=f"{name.upper()} (stand-in demand)")
-
-
 # Outline of the contiguous United States (lon, lat), simplified from Natural Earth (public domain).
 US_OUTLINE = [
     (-122.84, 49), (-120, 49), (-117.03, 49), (-116.05, 49), (-113, 49), (-110.05, 49),
@@ -463,3 +452,14 @@ US_OUTLINE = [
     46.86), (-124.4, 47.72), (-124.69, 48.18), (-124.57, 48.38), (-123.12, 48.04), (-122.59,
     47.1), (-122.34, 47.36), (-122.5, 48.18), (-122.84, 49),
 ]
+
+
+if __name__ == "__main__":
+    import sys
+    from ntf.simulator.simulator import ISP, Simulator, abilene, isp
+    name, *start = sys.argv[1:] or ["abilene"]
+    print(f"Loading {name.upper()} from this computer (SURF takes about 10 s) ...", flush=True)
+    if name.lower() == "abilene":
+        show(Simulator(**abilene()))
+    else:
+        show(Simulator(**isp(ISP / name.upper(), *start)), title=f"{name.upper()} (stand-in demand)")
