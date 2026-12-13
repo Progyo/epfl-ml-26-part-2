@@ -222,3 +222,10 @@ __marimo__/
 /data/
 
 /debug/
+
+# macOS
+.DS_Store
+
+# cluster job output
+/logs/
+/checkpoints/
