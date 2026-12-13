@@ -3,16 +3,18 @@
     sim = Simulator(**abilene(), scale=1.0)
     result = sim.step({6})            # next step with cable 6 (Denver - Kansas City) asleep
     result = sim.loads({6, 9}, t=5)   # what-if at step 5; the clock does not move
+    sim = Simulator(**abilene(), sleep_minutes=10, wake_minutes=15)   # step() requests take effect after these
 
 See Simulator for the model and loads() for the result. The heavy loops run in C++ (fast.cpp, built on first import
 with the system compiler); without a compiler the numpy code below gives the same results, slower.
 """
+import math
 import operator
 from collections import OrderedDict
 from pathlib import Path
 
 import numpy as np
-from scipy.sparse import csc_array, csr_array
+from scipy.sparse import csr_array
 from scipy.sparse.csgraph import dijkstra
 
 from ntf.simulator import fast
@@ -95,9 +97,15 @@ class Simulator:
     Routing: shortest paths by weight over the awake links, traffic split equally between equal-cost next hops at
     every router. An overloaded link drops the same share from every pair crossing it; a pair with no path loses
     everything; traffic from a router to itself never crosses a link and is never lost.
+    Delays (step() only; loads() is a what-if with none): asked to sleep, a link carries traffic for sleep_minutes more;
+    asked to wake, it carries nothing for wake_minutes more. A link counts as up in a step only if it is up all of it,
+    so shut-offs round down and wake-ups round up to whole steps of step_minutes. A request that reverses a change
+    under way cancels it (reverse="cancel") or waits for it to finish, then starts (reverse="finish").
+    State, per one-way link: on, and switch_at (the step it switches at, -1 if no change is under way).
     """
 
-    def __init__(self, od_bps, links, capacity_bps, weights, scale=1.0, *, names=None, cables=None, start=0):
+    def __init__(self, od_bps, links, capacity_bps, weights, scale=1.0, *, names=None, cables=None, start=0,
+                 sleep_minutes=0, wake_minutes=0, step_minutes=5, reverse="cancel"):
         self.od = _numbers(od_bps, "od_bps")
         if self.od.ndim != 3 or self.od.shape[1] != self.od.shape[2]:
             raise ValueError("od_bps must be (steps, n, n): step x source router x destination router, "
@@ -125,6 +133,15 @@ class Simulator:
         self.t = operator.index(start)
         if not 0 <= self.t < len(self.od):
             raise ValueError(f"start must be a step from 0 to {len(self.od) - 1}")
+        sleep, wake, step = (float(_numbers(v, k, ())) for k, v in
+                             [("sleep_minutes", sleep_minutes), ("wake_minutes", wake_minutes),
+                              ("step_minutes", step_minutes)])
+        if sleep < 0 or wake < 0 or step <= 0:
+            raise ValueError("sleep_minutes and wake_minutes must be 0 or more, step_minutes above 0")
+        if reverse not in ("cancel", "finish"):
+            raise ValueError(f'reverse must be "cancel" or "finish", got {reverse!r}')
+        self.sleep_steps, self.wake_steps, self.reverse = math.floor(sleep / step), math.ceil(wake / step), reverse
+        self.on, self.switch_at = np.ones(len(pairs), dtype=bool), np.full(len(pairs), -1)
         if cables is None:
             self.cables, waiting = [], {}  # waiting: (a, b) -> cables whose a -> b link has no reverse yet
             for k, (a, b) in enumerate(pairs):
@@ -143,12 +160,28 @@ class Simulator:
         self._routes = OrderedDict()
 
     def step(self, sleeping, one_way=False):
-        """Run the current step t with `sleeping` asleep, then move to t + 1. Same result as loads()."""
+        """Ask for `sleeping` asleep, run the current step t with the links that are on, then move to t + 1.
+
+        Result as loads() (with no delays, the same as loads(sleeping, t)): `sleeping` is the request, `on` what ran.
+        Plus switch_in: per one-way link, steps from t until it switches, 0 if no change is under way.
+        """
         if self.t >= len(self.od):
             raise IndexError(f"No more steps: the data ends at step {len(self.od) - 1}")
-        result = self.loads(sleeping, self.t, one_way)
+        sleeping = frozenset(sleeping)
+        want = np.ones(len(self.links), dtype=bool)
+        want[list(self._off(sleeping, one_way))] = False
+        t, on, at = self.t, self.on, self.switch_at
+        if self.reverse == "cancel":
+            at[want == on] = -1
+        for _ in range(2):  # finish: a change landing now lets the reverse one start this same step
+            start = (at < 0) & (want != on)
+            at[start] = t + np.where(want, self.wake_steps, self.sleep_steps)[start]
+            land = (at >= 0) & (at <= t)
+            on[land] = ~on[land]
+            at[land] = -1
+        result = self.loads(np.flatnonzero(~on), t, one_way=True)
         self.t += 1
-        return result
+        return result | {"sleeping": sleeping, "switch_in": np.where(at >= 0, at - t, 0)}
 
     def loads(self, sleeping, t, one_way=False):
         """What step t (an int, or a slice for many steps at once) looks like with `sleeping` asleep. Moves nothing.
@@ -164,13 +197,15 @@ class Simulator:
             range(len(self.od))[t]  # checks t, int or slice, against the data
         except IndexError:
             raise IndexError(f"Step {t} is outside the data (0-{len(self.od) - 1})") from None
-        od = self.od[t].reshape(-1, self.n ** 2) * self.scale
-        load = (route["R"] @ od.T).T  # exact unless a link is over capacity
-        delivered = od * route["keep"]
+        delivered = self.od[t].reshape(-1, self.n ** 2) * self.scale  # a copy: all demand, until losses come off
+        total = delivered.sum(axis=1)
+        # exact unless a link is over capacity
+        load = fast.loads(route, delivered) if "order" in route else (route["R"] @ delivered.T).T
+        if route["broken"]:
+            delivered *= route["keep"]  # pairs with no path: nothing arrives (and they put no load on any link)
         for s in np.flatnonzero((load > self.capacity).any(axis=1)):
-            load[s], lost = self._overloaded(od[s], route, load[s])
+            load[s], lost = self._overloaded(delivered[s], route, load[s])
             delivered[s] -= lost
-        total = od.sum(axis=1)
         result = {"load": load, "utilisation": load / self.capacity, "loss": np.maximum(load - self.capacity, 0),
                   "delivered": delivered.reshape(-1, self.n, self.n),
                   "lost_pct": 100 * np.divide(total - delivered.sum(axis=1), total,
@@ -199,8 +234,9 @@ class Simulator:
         """Routing with the one-way links `off` asleep, worked out once per sleep set and kept while memory allows.
 
         Every pair takes the shortest paths by weight over the awake links; a router with several equal-cost next
-        hops splits its traffic equally between them. Kept as the paths with their shares, and as the sparse
-        matrix R (links x pairs): R[k, p] = share of pair p's traffic that crosses link k.
+        hops splits its traffic equally between them. Kept by the C++ backend as each destination's next hops (see
+        fast.route), by the numpy code as the paths with their shares and the sparse matrix R (links x pairs):
+        R[k, p] = share of pair p's traffic that crosses link k.
         """
         if off in self._routes:
             self._routes.move_to_end(off)
@@ -210,18 +246,18 @@ class Simulator:
         on[list(off)] = False
         if fast.lib:
             route = fast.route(n, self.links, self.weights, on)
-            route["R"] = csc_array((route.pop("value"), route.pop("row"), route.pop("column")), shape=(e, n * n))
+            keep = route.pop("reached").T.ravel()  # [source, destination]: pairs with a path, and each router itself
         else:
             route = self._paths(on)
-        keep = np.eye(n, dtype=bool).ravel()  # pairs with a path, and every router to itself
-        keep[route["pair"]] = True
+            keep = np.eye(n, dtype=bool).ravel()
+            keep[route["pair"]] = True
         on.flags.writeable = False
         groups = _groups(self.names, keep.reshape(n, n))
-        R = route["R"]
         route |= {"keep": keep, "on": on, "links_off": len(off), "broken": not keep.all(), "groups": groups,
-                  "groups_text": _split_text(groups) if len(groups) > 1 else "",
-                  "bytes": sum(x.nbytes for x in [*route.values(), R.data, R.indices, R.indptr]
-                               if isinstance(x, np.ndarray))}
+                  "groups_text": _split_text(groups) if len(groups) > 1 else ""}
+        R = route.get("R")  # numpy code only
+        arrays = [*route.values()] + ([R.data, R.indices, R.indptr] if R is not None else [])
+        route["bytes"] = sum(x.nbytes for x in arrays if isinstance(x, np.ndarray))
         self._routes[off] = route
         while len(self._routes) > 1 and len(self._routes) * route["bytes"] > CACHE_BYTES:  # sizes are alike
             self._routes.popitem(last=False)
@@ -277,7 +313,7 @@ class Simulator:
         less than `full`, so only links over capacity in `full` ever drop traffic: paths that avoid them always
         arrive whole and are left out of the loop.
         """
-        if "links" in route:  # routed by the C++ backend
+        if "order" in route:  # routed by the C++ backend
             return fast.overload(od, self.capacity, full, route, TOLERANCE, MAX_ROUNDS)
         e = len(self.capacity)
         over = np.append(full > self.capacity, False)  # index e is the padding of short paths
@@ -326,6 +362,8 @@ def _lines(path):
 
 def _groups(names, reach):
     """Groups of routers that can all reach each other in both directions."""
+    if reach.all():
+        return (tuple(names),)
     both = reach & reach.T
     seen, groups = set(), []
     for i in range(len(names)):

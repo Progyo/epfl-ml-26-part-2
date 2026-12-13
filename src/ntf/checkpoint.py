@@ -9,7 +9,7 @@
 
 state: anything pickle can store. Put in everything needed to continue exactly: model and optimizer (for PyTorch,
 model.state_dict() and optimizer.state_dict()), step, random states (random.getstate(), np.random.get_state(),
-torch.get_rng_state()), and for the simulator its clock sim.t and the links asleep. Only load checkpoints you
+torch.get_rng_state()), and for the simulator sim.t, sim.on and sim.switch_at. Only load checkpoints you
 wrote yourself: loading a pickle can run code.
 """
 import os

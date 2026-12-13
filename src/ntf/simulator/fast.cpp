@@ -1,176 +1,191 @@
-// The simulator's two heavy loops: routing a sleep set, and the overload loop of one step.
-// Compiled on first use and loaded with ctypes by fast.py; simulator.py has the same model in numpy as a fallback.
+// The simulator's heavy loops; compiled on first use and loaded with ctypes by fast.py. simulator.py has the same
+// model in numpy (by whole paths) as a fallback, and the tests check that both give the same results.
+//
+// Routing is kept per destination d as a DAG: the routers that can reach d, nearest first (order), and for each of
+// them its equal-cost next hops towards d. Traffic is then pushed hop by hop from the farthest router inwards, each
+// router splitting what it holds equally between its next hops, as routers do. No path is ever listed.
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <functional>
 #include <limits>
+#include <numeric>
 #include <queue>
+#include <system_error>
+#include <thread>
 #include <vector>
 
-struct Routing {
-    std::vector<int64_t> pair, start{0};   // path q: pair[q], links[start[q] .. start[q + 1]]
-    std::vector<double> share;             // share of its pair's traffic that takes path q
-    std::vector<int32_t> links;
-    std::vector<int32_t> column{0}, row;   // R in CSC form: pair p's links row[column[p] .. column[p + 1]]
-    std::vector<double> value;             // ... with the share of p's traffic on each
+namespace {
+struct Dag {
+    int32_t n, e;
+    const int32_t *order, *reach, *first, *hops, *dst;
+    const int32_t* routers(int32_t d) const { return order + (size_t)d * n; }
+    const int32_t* starts(int32_t d) const { return first + (size_t)d * (n + 1); }
+    const int32_t* links(int32_t d) const { return hops + (size_t)d * e; }
 };
 
+// Adds the traffic towards d to load. With ratio, each link passes only that share of what enters it.
+void push(const Dag& g, int32_t d, const double* od, const double* ratio, double* load, double* inflow) {
+    const int32_t *at = g.routers(d), *f = g.starts(d), *h = g.links(d);
+    for (int32_t i = 0; i < g.reach[d]; ++i) inflow[at[i]] = 0;
+    for (int32_t i = g.reach[d] - 1; i >= 1; --i) {  // farthest first: all its inflow has arrived
+        const int32_t u = at[i];
+        const double x = (od[(size_t)u * g.n + d] + inflow[u]) / (f[i + 1] - f[i]);
+        for (int32_t j = f[i]; j < f[i + 1]; ++j) {
+            load[h[j]] += x;
+            inflow[g.dst[h[j]]] += ratio ? x * ratio[h[j]] : x;
+        }
+    }
+}
+
+// Runs work on `threads` threads; each takes items from the shared counter until none are left, so the split is
+// even and no item's result depends on the thread count.
+void run(int32_t threads, const std::function<void(std::atomic<int32_t>&)>& work) {
+    std::atomic<int32_t> next{0};
+    std::vector<std::thread> pool;
+    for (int32_t t = 1; t < threads; ++t) {
+        try {
+            pool.emplace_back(work, std::ref(next));
+        } catch (const std::system_error&) {
+            break;  // no more threads available: the running ones take the remaining items
+        }
+    }
+    work(next);
+    for (auto& p : pool) p.join();
+}
+
+// y = start (or zeros) + the traffic towards destinations ds, pushed as in push(). The destinations go in blocks of
+// BLOCK, each summed from zero (blocks shared out over threads), then added in order: the same sums whatever the
+// thread count, so results are identical on every machine.
+constexpr size_t BLOCK = 32;
+void push_blocks(const Dag& g, const std::vector<int32_t>& ds, const double* od, const double* ratio,
+                 int32_t threads, const double* start, double* y) {
+    const size_t e = g.e, blocks = (ds.size() + BLOCK - 1) / BLOCK;
+    std::vector<double> parts(blocks * e);
+    run(std::min<int32_t>(threads, blocks), [&](std::atomic<int32_t>& next) {
+        std::vector<double> inflow(g.n);
+        for (int32_t b; (size_t)(b = next++) < blocks;)
+            for (size_t i = b * BLOCK; i < std::min(ds.size(), (b + 1) * BLOCK); ++i)
+                push(g, ds[i], od, ratio, &parts[b * e], inflow.data());
+    });
+    if (start) std::copy(start, start + e, y);
+    else std::fill(y, y + e, 0.0);
+    for (size_t b = 0; b < blocks; ++b)
+        for (size_t k = 0; k < e; ++k) y[k] += parts[b * e + k];
+}
+}  // namespace
+
 extern "C" {
-
-// Shortest paths by weight over the awake links, traffic split equally between equal-cost next hops at every router.
-// Works one destination d at a time, routers in order of distance to d, so a router's paths to d are its next hops
-// followed by the next router's paths, which are already done.
-Routing* route(int32_t n, int32_t e, const int32_t* src, const int32_t* dst, const double* weight,
-               const uint8_t* awake) {
-    const double inf = std::numeric_limits<double>::infinity();
-    std::vector<std::vector<int32_t>> out(n), into(n);
+// Equal-cost shortest paths towards every router d over the awake links. Each d is written to its own rows:
+// order[d, :reach[d]] = routers that reach d, nearest first (d itself first); the next hops of order[d, i] are
+// links hops[d, first[d, i]:first[d, i + 1]]; reached[d, u] = 1 if u reaches d.
+void route(int32_t n, int32_t e, const int32_t* src, const int32_t* dst, const double* weight, const uint8_t* awake,
+           int32_t threads, int32_t* order, int32_t* reach, int32_t* first, int32_t* hops, uint8_t* reached) {
+    std::vector<int32_t> out(n + 1), in(n + 1);  // awake links leaving / entering router u: out_link[out[u]:out[u+1]]
     for (int32_t k = 0; k < e; ++k)
-        if (awake[k]) {
-            out[src[k]].push_back(k);
-            into[dst[k]].push_back(k);
+        if (awake[k]) ++out[src[k] + 1], ++in[dst[k] + 1];
+    for (int32_t u = 0; u < n; ++u) out[u + 1] += out[u], in[u + 1] += in[u];
+    std::vector<int32_t> out_link(out[n]), in_link(in[n]), o(out.begin(), out.end() - 1), i(in.begin(), in.end() - 1);
+    for (int32_t k = 0; k < e; ++k)
+        if (awake[k]) out_link[o[src[k]]++] = k, in_link[i[dst[k]]++] = k;
+    run(threads, [&](std::atomic<int32_t>& next) {
+        const double inf = std::numeric_limits<double>::infinity();
+        std::vector<double> to(n);  // shortest distance to d
+        std::priority_queue<std::pair<double, int32_t>, std::vector<std::pair<double, int32_t>>, std::greater<>> heap;
+        for (int32_t d; (d = next++) < n;) {
+            int32_t *at = order + (size_t)d * n, *f = first + (size_t)d * (n + 1), *h = hops + (size_t)d * e, count = 0;
+            uint8_t* r = reached + (size_t)d * n;
+            std::fill(r, r + n, 0);
+            std::fill(to.begin(), to.end(), inf);
+            to[d] = 0;
+            heap.emplace(0.0, d);
+            while (!heap.empty()) {  // Dijkstra backwards from d
+                auto [dv, v] = heap.top();
+                heap.pop();
+                if (dv > to[v]) continue;  // outdated entry
+                at[count++] = v;
+                r[v] = 1;
+                for (int32_t j = in[v]; j < in[v + 1]; ++j) {
+                    const int32_t k = in_link[j], u = src[k];
+                    if (dv + weight[k] < to[u]) to[u] = dv + weight[k], heap.emplace(to[u], u);
+                }
+            }
+            reach[d] = count;
+            f[0] = f[1] = 0;
+            for (int32_t p = 1; p < count; ++p) {
+                const int32_t u = at[p];
+                f[p + 1] = f[p];
+                for (int32_t j = out[u]; j < out[u + 1]; ++j) {  // links that start a shortest path; integer weights
+                    const int32_t k = out_link[j];               // tie exactly, the tolerance only absorbs rounding
+                    if (std::fabs(to[dst[k]] + weight[k] - to[u]) <= 1e-12 * to[u]) h[f[p + 1]++] = k;
+                }
+            }
         }
-    auto* r = new Routing();
-    std::vector<int64_t> first(n), last(n);  // router u's paths to the current d: first[u] .. last[u]
-    std::vector<int64_t> begin((size_t)n * n, 0), end((size_t)n * n, 0);  // pair p: R column rows[begin[p] .. end[p]]
-    std::vector<int32_t> rows, order, hops;  // rows, values: R's columns as worked out; pair order at the end
-    std::vector<double> values, to(n);
-    std::vector<std::pair<int32_t, double>> column;
-    using Item = std::pair<double, int32_t>;
-    std::priority_queue<Item, std::vector<Item>, std::greater<Item>> heap;
+    });
+}
+
+// Load per link of each step if every link passes everything: od is (steps, n * n), load (steps, e).
+void loads(int32_t n, int32_t e, int32_t steps, int32_t threads, const int32_t* order, const int32_t* reach,
+           const int32_t* first, const int32_t* hops, const int32_t* dst, const double* od, double* load) {
+    const Dag g{n, e, order, reach, first, hops, dst};
+    std::vector<int32_t> all(n);
+    std::iota(all.begin(), all.end(), 0);
+    if (steps >= threads)  // many steps: a whole step per thread at a time
+        run(threads, [&](std::atomic<int32_t>& item) {
+            for (int32_t s; (s = item++) < steps;)
+                push_blocks(g, all, od + (size_t)s * n * n, nullptr, 1, nullptr, load + (size_t)s * e);
+        });
+    else  // few steps: each step's blocks are shared out
+        for (int32_t s = 0; s < steps; ++s)
+            push_blocks(g, all, od + (size_t)s * n * n, nullptr, threads, nullptr, load + (size_t)s * e);
+}
+
+// One step with a link over capacity (see Simulator._overloaded). full: the loads if every link passed everything.
+// Each link passes capacity / load of what reaches it, repeated until those shares change by at most tolerance.
+// Only destinations whose DAG holds a link over capacity in `full` can lose traffic, so only they are re-pushed.
+// Writes load and lost (n * n, zeros on entry); returns the rounds used, or -1 if the shares did not settle.
+int32_t overload(int32_t n, int32_t e, int32_t threads, const int32_t* order, const int32_t* reach,
+                 const int32_t* first, const int32_t* hops, const int32_t* dst, const double* od,
+                 const double* capacity, const double* full, double tolerance, int32_t max_rounds, double* load,
+                 double* lost) {
+    const Dag g{n, e, order, reach, first, hops, dst};
+    std::vector<int32_t> hit, rest;
     for (int32_t d = 0; d < n; ++d) {
-        std::fill(to.begin(), to.end(), inf);  // to[u]: shortest distance from u to d, by Dijkstra backwards from d
-        order.clear();
-        to[d] = 0;
-        heap.push({0.0, d});
-        while (!heap.empty()) {
-            auto [du, u] = heap.top();
-            heap.pop();
-            if (du > to[u]) continue;  // outdated entry
-            order.push_back(u);
-            for (int32_t k : into[u])
-                if (du + weight[k] < to[src[k]]) {
-                    to[src[k]] = du + weight[k];
-                    heap.push({to[src[k]], src[k]});
-                }
-        }
-        for (size_t i = 1; i < order.size(); ++i) {  // order[0] is d
-            int32_t u = order[i];
-            hops.clear();  // next hops: links that start a shortest path (the tolerance only absorbs rounding)
-            for (int32_t k : out[u])
-                if (to[dst[k]] < inf && std::fabs(to[dst[k]] + weight[k] - to[u]) <= 1e-12 * to[u]) hops.push_back(k);
-            const double split = hops.size();
-            first[u] = (int64_t)r->pair.size();
-            column.clear();
-            for (int32_t k : hops) {
-                const int32_t v = dst[k];
-                column.push_back({k, 1 / split});
-                if (v == d) {
-                    r->pair.push_back((int64_t)u * n + d);
-                    r->share.push_back(1 / split);
-                    r->links.push_back(k);
-                    r->start.push_back((int64_t)r->links.size());
-                    continue;
-                }
-                for (int64_t q = first[v]; q < last[v]; ++q) {
-                    r->pair.push_back((int64_t)u * n + d);
-                    r->share.push_back(r->share[q] / split);
-                    r->links.push_back(k);
-                    for (int64_t j = r->start[q]; j < r->start[q + 1]; ++j) {
-                        const int32_t link = r->links[j];
-                        r->links.push_back(link);
-                    }
-                    r->start.push_back((int64_t)r->links.size());
-                }
-                for (int64_t j = begin[(size_t)v * n + d]; j < end[(size_t)v * n + d]; ++j)
-                    column.push_back({rows[j], values[j] / split});
-            }
-            last[u] = (int64_t)r->pair.size();
-            std::sort(column.begin(), column.end());  // by link; branches that meet again share links
-            const size_t c = (size_t)u * n + d;
-            begin[c] = (int64_t)rows.size();
-            for (auto [k, x] : column)
-                if ((int64_t)rows.size() > begin[c] && rows.back() == k) {
-                    values.back() += x;
-                } else {
-                    rows.push_back(k);
-                    values.push_back(x);
-                }
-            end[c] = (int64_t)rows.size();
-        }
+        const int32_t *f = g.starts(d), *h = g.links(d);
+        bool over = false;
+        for (int32_t j = 0; j < f[reach[d]] && !over; ++j) over = full[h[j]] > capacity[h[j]];
+        (over ? hit : rest).push_back(d);
     }
-    for (size_t c = 0; c < (size_t)n * n; ++c) {  // R's columns in pair order
-        r->row.insert(r->row.end(), rows.begin() + begin[c], rows.begin() + end[c]);
-        r->value.insert(r->value.end(), values.begin() + begin[c], values.begin() + end[c]);
-        r->column.push_back((int32_t)r->row.size());
-    }
-    return r;
-}
-
-void routing_sizes(const Routing* r, int64_t* sizes) {
-    sizes[0] = (int64_t)r->pair.size();
-    sizes[1] = (int64_t)r->links.size();
-    sizes[2] = (int64_t)r->row.size();
-}
-
-void routing_copy(const Routing* r, int64_t* pair, double* share, int64_t* start, int32_t* links, int32_t* column,
-                  int32_t* row, double* value) {
-    std::copy(r->pair.begin(), r->pair.end(), pair);
-    std::copy(r->share.begin(), r->share.end(), share);
-    std::copy(r->start.begin(), r->start.end(), start);
-    std::copy(r->links.begin(), r->links.end(), links);
-    std::copy(r->column.begin(), r->column.end(), column);
-    std::copy(r->row.begin(), r->row.end(), row);
-    std::copy(r->value.begin(), r->value.end(), value);
-}
-
-void routing_free(Routing* r) { delete r; }
-
-// One step with a link over capacity. full: the loads if every link passed everything. Each link only sees what got
-// through the links before it on each path and passes capacity / load of it, repeated until those shares settle.
-// Only links over capacity in `full` can ever drop traffic, so only paths through them are followed.
-// Writes the loads and adds each pair's lost traffic to `lost`; returns the rounds used, or -1 if it did not settle.
-int32_t overload(int32_t e, int64_t paths, const int64_t* start, const int32_t* links, const int64_t* pair,
-                 const double* share, const double* od, const double* capacity, const double* full, double tolerance,
-                 int32_t max_rounds, double* load, double* lost) {
-    std::vector<char> over(e);
-    for (int32_t k = 0; k < e; ++k) over[k] = full[k] > capacity[k];
-    std::vector<int64_t> hit;
-    std::vector<double> flow, whole(full, full + e);
-    for (int64_t q = 0; q < paths; ++q)
-        for (int64_t i = start[q]; i < start[q + 1]; ++i)
-            if (over[links[i]]) {
-                hit.push_back(q);
-                flow.push_back(od[pair[q]] * share[q]);
-                for (int64_t j = start[q]; j < start[q + 1]; ++j) whole[links[j]] -= flow.back();
-                break;
-            }
-    std::vector<double> ratio(e, 1.0), next(e);
+    std::vector<double> whole(e), ratio(e, 1.0), next(e);
+    push_blocks(g, rest, od, nullptr, threads, nullptr, whole.data());  // arrives whole every round
     for (int32_t round = 0; round < max_rounds; ++round) {
-        std::copy(whole.begin(), whole.end(), load);
-        for (size_t h = 0; h < hit.size(); ++h) {
-            double left = flow[h];
-            for (int64_t i = start[hit[h]]; i < start[hit[h] + 1]; ++i) {
-                load[links[i]] += left;
-                left *= ratio[links[i]];
-            }
-        }
+        push_blocks(g, hit, od, ratio.data(), threads, whole.data(), load);
         double change = 0;
         for (int32_t k = 0; k < e; ++k) {
             next[k] = load[k] > capacity[k] ? capacity[k] / load[k] : 1.0;
             change = std::max(change, std::fabs(next[k] - ratio[k]));
         }
         if (change <= tolerance) {
-            for (size_t h = 0; h < hit.size(); ++h) {
-                double left = flow[h];
-                for (int64_t i = start[hit[h]]; i < start[hit[h] + 1]; ++i) left *= next[links[i]];
-                lost[pair[hit[h]]] += flow[h] - left;
-            }
+            const size_t blocks = (hit.size() + BLOCK - 1) / BLOCK;  // whole blocks: each thread writes its own columns
+            run(std::min<int32_t>(threads, blocks), [&](std::atomic<int32_t>& item) {
+                std::vector<double> arrives(n);  // share of a router's traffic to d that arrives, nearest first
+                for (int32_t b; (size_t)(b = item++) < blocks;)
+                    for (size_t i = b * BLOCK; i < std::min(hit.size(), (b + 1) * BLOCK); ++i) {
+                        const int32_t d = hit[i], *at = g.routers(d), *f = g.starts(d), *h = g.links(d);
+                        arrives[d] = 1;
+                        for (int32_t p = 1; p < reach[d]; ++p) {
+                            double sum = 0;
+                            for (int32_t j = f[p]; j < f[p + 1]; ++j) sum += next[h[j]] * arrives[dst[h[j]]];
+                            arrives[at[p]] = sum / (f[p + 1] - f[p]);
+                            lost[(size_t)at[p] * n + d] = od[(size_t)at[p] * n + d] * (1 - arrives[at[p]]);
+                        }
+                    }
+            });
             return round + 1;
         }
         std::swap(ratio, next);
     }
     return -1;
 }
-
 }  // extern "C"
