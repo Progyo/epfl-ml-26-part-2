@@ -17,6 +17,9 @@ from scipy.sparse.csgraph import dijkstra
 
 from ntf.simulator import fast
 
+from ntf.data.graph import Graph
+from ntf.data.dataset import NetworkData
+
 DATA = Path(__file__).resolve().parents[3] / "data"
 ABILENE = DATA / "abilene"  # the Abilene files from its readme (X01.gz, A, links, ...), next to the SNDlib download
 ISP = DATA / "isp"  # SURF and SWITCH, from scripts/download_data.sh
@@ -338,3 +341,14 @@ def _split_text(groups):
     *small, largest = sorted(groups, key=len)
     parts = ["{" + ", ".join(g) + "}" for g in small] + [f"the other {len(largest)}"]
     return ", ".join(parts[:-1]) + " and " + parts[-1]
+
+
+
+def make_simulator(data: NetworkData, graph: Graph):
+    idx = {n: i for i, n in enumerate(graph.nodes)}
+    links = np.c_[data.links.src.map(idx), data.links.dst.map(idx)]
+    # Convert from Gbit/s to bit/s
+    od = np.nan_to_num(data.od_matrix(graph.nodes)).clip(0) * 1e9      
+    return Simulator(od_bps=od, links=links, names=graph.nodes,
+                     capacity_bps=data.links.capacity_gbps.to_numpy() * 1e9,
+                     weights=data.links.weight.to_numpy())
