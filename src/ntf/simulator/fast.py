@@ -80,11 +80,20 @@ def _threads(ns):
     return max(1, min(THREADS, ns // 50_000))
 
 
+UNSETTLED = 0  # steps whose pass ratios did not settle even with damping (see overload() in fast.cpp)
+
+
 def overload(od, capacity, full, route, tolerance, max_rounds):
-    """(load per link, traffic lost per pair) of a step with a link over capacity; see overload() in fast.cpp."""
+    """(load per link, traffic lost per pair) of a step with a link over capacity; see overload() in fast.cpp.
+
+    Deviation: a step whose pass ratios do not settle, even with the damped rounds after max_rounds plain ones, no
+    longer raises; it keeps the last ratios, with a warning, and counts in UNSETTLED."""
+    global UNSETTLED
     load, lost = np.empty(len(capacity)), np.zeros(len(od))
     n, e = len(route["reach"]), len(capacity)
-    if lib.overload(n, e, _threads(n * (n + e)), *route["dag"], np.ascontiguousarray(od),
-                    capacity, np.ascontiguousarray(full), tolerance, max_rounds, load, lost) < 0:
-        raise RuntimeError(f"Pass ratios did not settle within {max_rounds} rounds")
+    rounds = lib.overload(n, e, _threads(n * (n + e)), *route["dag"], np.ascontiguousarray(od),
+                          capacity, np.ascontiguousarray(full), tolerance, max_rounds, load, lost)
+    if rounds < 0:
+        UNSETTLED += 1
+        warnings.warn(f"Pass ratios did not settle within {-rounds} rounds (plain and damped); using the last ones")
     return load, lost

@@ -83,6 +83,11 @@ class AxialODAttention(nn.Module):
         m, s, d = x.shape
         h = self.n_heads
         q, k, v = (proj[n](x).view(m, s, h, d // h).transpose(1, 2) for n in ('q', 'k', 'v'))
+        if not (self.sparse_queries and s > 2):
+            # Fused kernel: the same softmax(q k^T / sqrt(d / h)) v without the (M, h, S, S) score and probability
+            # tensors (14 GB each for SWITCH at 5 minutes: M = 288 steps x 145 routers).
+            out = torch.nn.functional.scaled_dot_product_attention(q, k, v)
+            return proj['o'](self.dropout(out.transpose(1, 2).reshape(m, s, d)))
         probs = torch.softmax(q @ k.transpose(-1, -2) / math.sqrt(d // h), dim=-1)  # (M, h, S, S)
         out = probs @ v
         if self.sparse_queries and s > 2:
@@ -170,11 +175,14 @@ class PeriodSparseAttention(nn.Module):
         # (W, G, h, L, e)
         q, k, v = self.qkv(x).view(windows, group, length, 3, h, d // h).permute(3, 0, 1, 4, 2, 5)
         grouped = x.view(windows, group, length, d)
-        # (W, h, L, L)
-        allowed = torch.stack([~period_mask(length, length, find_periods(grouped[w], h), x.device, self.causal)
-                               for w in range(windows)])
-        # Fused kernel: same masked softmax attention, without separate score, mask and softmax tensors.
-        out = torch.nn.functional.scaled_dot_product_attention(q, k, v, attn_mask=allowed[:, None])
+        # Fused kernel: same masked softmax attention, without separate score, mask and softmax tensors. It takes
+        # 4-D (sequences, heads, L, e) inputs only (5-D ones fall back to materializing the (W, G, h, L, L) scores,
+        # 26 GB for SWITCH at 5 minutes), so one call per window, its (h, L, L) mask broadcast over its G sequences.
+        out = torch.stack([
+            torch.nn.functional.scaled_dot_product_attention(
+                q[w], k[w], v[w],
+                attn_mask=~period_mask(length, length, find_periods(grouped[w], h), x.device, self.causal)[None])
+            for w in range(windows)])  # (W, G, h, L, e)
         return self.out(self.dropout(out.permute(0, 1, 3, 2, 4).reshape(m, length, d)))
 
 

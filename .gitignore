@@ -1,3 +1,10 @@
+# Run outputs, data and downloads (see README.md)
+/experiments/
+/data/
+/dataset/
+
+.vscode
+
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[codz]

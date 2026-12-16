@@ -16,8 +16,8 @@ The decoder is Informer-style: the last ``label_len`` context steps followed by 
 It adds full cross-attention to the encoder output (per cell), and a linear head reads off the forecasts.
 
 Paper training (§5.2.2): clip at the 98th percentile, fill gaps from neighbours, natural log, split 6:2:2, Adam
-lr 1e-4, batch 16, early stopping within 8 epochs. The model applies log1p + standardization; clipping and gap
-filling are left to the data.
+lr 1e-4, batch 16, early stopping within 8 epochs. The model applies log1p (the paper's natural log, kept finite at
+zero) and no further scaling; clipping and gap filling are left to the data.
 
 Deviations, all because the paper's code is not public or would not scale with N:
 * OD Attention uses shared d_model projections along the source and destination axes (`layers.AxialODAttention`)
@@ -28,6 +28,11 @@ Deviations, all because the paper's code is not public or would not scale with N
 * Learned source and destination embeddings are added so that cells are distinguishable.
 * Unstated paper defaults are prototype choices: d_model 32, 2 encoder layers, 1 decoder layer, Chebyshev order 2,
   alpha 0.5.
+
+Memory: with ``checkpoint`` each spatial block and temporal layer keeps only its input during training and recomputes
+the rest in the backward pass (same results, about a third more compute). Default: on when the encoder holds more
+than 1 million tokens (context x N^2; on SWITCH, 96 steps x 145^2 = 2.0 million tokens need about 25 GB of
+activations without it, more than a 24 GB GPU has, and about 10 GB with it).
 """
 
 from __future__ import annotations
@@ -35,6 +40,7 @@ from __future__ import annotations
 import numpy as np
 import torch
 from torch import nn
+from torch.utils.checkpoint import checkpoint as recompute
 
 from ntf.model.layers import AxialODAttention, ChebConv2D, PeriodSparseAttention, chebyshev_basis, sinusoidal_encoding
 from ntf.model.torch_model import TorchForecastingModel
@@ -77,13 +83,13 @@ class TemporalLayer(nn.Module):
 
 class ODformerModule(nn.Module):
     def __init__(self, n_nodes, horizon, label_len, d_model, n_heads, enc_layers, dec_layers, basis, alpha,
-                 dropout, sparse_queries):
+                 dropout, sparse_queries, checkpoint: bool = False):
         super().__init__()
-        self.horizon, self.label_len, self.d_model = horizon, label_len, d_model
+        self.horizon, self.label_len, self.d_model, self.checkpoint = horizon, label_len, d_model, checkpoint
         self.value = nn.Linear(1, d_model)
         self.origin = nn.Parameter(torch.randn(n_nodes, d_model) * 0.02)
         self.destination = nn.Parameter(torch.randn(n_nodes, d_model) * 0.02)
-        spatial = lambda: SpatialBlock(d_model, basis, alpha, n_heads, dropout, sparse_queries)  # noqa: E731
+        spatial = lambda: SpatialBlock(d_model, basis, alpha, n_heads, dropout, sparse_queries)
         self.enc_spatial = nn.ModuleList(spatial() for _ in range(enc_layers))
         self.enc_temporal = nn.ModuleList(TemporalLayer(d_model, n_heads, dropout, cross=False, group_size=n_nodes ** 2)
                                           for _ in range(enc_layers))
@@ -107,20 +113,26 @@ class ODformerModule(nn.Module):
         b, t, n, _, d = h.shape
         return h.permute(0, 2, 3, 1, 4).reshape(b * n * n, t, d)
 
+    def _layer(self, layer, *inputs):
+        """layer(*inputs), recomputed in the backward pass instead of kept when checkpointing (RNG state restored)."""
+        if self.checkpoint and self.training and torch.is_grad_enabled():
+            return recompute(layer, *inputs, use_reentrant=False)
+        return layer(*inputs)
+
     def forward(self, x):  # (B, L, N, N) -> (B, H, N, N)
         b, length, n, _ = x.shape
         h = self._embed(x, 0)
         for spatial, temporal in zip(self.enc_spatial, self.enc_temporal):
-            h = self._spatial(spatial, h)
-            h = temporal(self._to_pairs(h)).view(b, n, n, length, -1).permute(0, 3, 1, 2, 4)
+            h = self._layer(lambda v, block=spatial: self._spatial(block, v), h)
+            h = self._layer(temporal, self._to_pairs(h)).view(b, n, n, length, -1).permute(0, 3, 1, 2, 4)
         memory = self._to_pairs(h)
 
         start = x[:, -self.label_len:]
         decoder_in = torch.cat([start, start.new_zeros(b, self.horizon, n, n)], dim=1)
-        d = self._spatial(self.dec_spatial, self._embed(decoder_in, length - self.label_len))
+        d = self._layer(lambda v: self._spatial(self.dec_spatial, v), self._embed(decoder_in, length - self.label_len))
         d = self._to_pairs(d)
         for temporal in self.dec_temporal:
-            d = temporal(d, memory)
+            d = self._layer(temporal, d, memory)
         out = self.head(d[:, -self.horizon:]).view(b, n, n, self.horizon)
         return out.permute(0, 3, 1, 2)
 
@@ -129,8 +141,8 @@ class ODformer(TorchForecastingModel):
     def __init__(self, context_length: int, steps: int = 1, *, d_model: int = 32, n_heads: int = 4,
                  enc_layers: int = 2, dec_layers: int = 1, label_len: int | None = None, cheb_order: int = 2,
                  alpha: float = 0.5, dropout: float = 0.1, sparse_queries: bool = False,
-                 scaler: str = "log_standard", lr: float = 1e-4, batch_size: int = 16, max_epochs: int = 8,
-                 patience: int = 3, **kwargs):
+                 checkpoint: bool | None = None, scaler: str = "log", lr: float = 1e-4,
+                 batch_size: int = 16, max_epochs: int = 8, patience: int = 3, **kwargs):
         super().__init__(context_length, steps, scaler=scaler, lr=lr, batch_size=batch_size,
                          max_epochs=max_epochs, patience=patience, **kwargs)
         if not 0 <= alpha <= 1:
@@ -138,8 +150,11 @@ class ODformer(TorchForecastingModel):
         self.d_model, self.n_heads, self.enc_layers, self.dec_layers = d_model, n_heads, enc_layers, dec_layers
         self.label_len = label_len or max(1, context_length // 2)
         self.cheb_order, self.alpha, self.dropout, self.sparse_queries = cheb_order, alpha, dropout, sparse_queries
+        self.checkpoint = checkpoint  # None: decided in build_module from the encoder's size
 
     def build_module(self, train: np.ndarray):
         basis = chebyshev_basis(self.graph.adjacency.astype(float), self.cheb_order)
-        return ODformerModule(len(self.graph.nodes), self.steps, self.label_len, self.d_model, self.n_heads,
-                              self.enc_layers, self.dec_layers, basis, self.alpha, self.dropout, self.sparse_queries)
+        n = len(self.graph.nodes)
+        checkpoint = self.checkpoint if self.checkpoint is not None else self.context_length * n * n > 1_000_000
+        return ODformerModule(n, self.steps, self.label_len, self.d_model, self.n_heads, self.enc_layers,
+                              self.dec_layers, basis, self.alpha, self.dropout, self.sparse_queries, checkpoint)

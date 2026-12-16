@@ -144,7 +144,13 @@ void loads(int32_t n, int32_t e, int32_t steps, int32_t threads, const int32_t* 
 // One step with a link over capacity (see Simulator._overloaded). full: the loads if every link passed everything.
 // Each link passes capacity / load of what reaches it, repeated until those shares change by at most tolerance.
 // Only destinations whose DAG holds a link over capacity in `full` can lose traffic, so only they are re-pushed.
-// Writes load and lost (n * n, zeros on entry); returns the rounds used, or -1 if the shares did not settle.
+// Writes load and lost (n * n, zeros on entry); returns the rounds used, or minus the rounds used if the shares did
+// not settle (load and lost are then those of the last shares).
+//
+// Deviation from plain repetition (added after a sweep run crashed on a step whose shares never settled, links over
+// capacity feeding each other): if max_rounds plain rounds do not settle, up to 4 * max_rounds damped rounds follow,
+// each moving the shares only part of the way (alpha, halved every max_rounds / 2 rounds). Settled shares solve the
+// same equations; a step that settles within the plain rounds is computed exactly as before.
 int32_t overload(int32_t n, int32_t e, int32_t threads, const int32_t* order, const int32_t* reach,
                  const int32_t* first, const int32_t* hops, const int32_t* dst, const double* od,
                  const double* capacity, const double* full, double tolerance, int32_t max_rounds, double* load,
@@ -159,33 +165,52 @@ int32_t overload(int32_t n, int32_t e, int32_t threads, const int32_t* order, co
     }
     std::vector<double> whole(e), ratio(e, 1.0), next(e);
     push_blocks(g, rest, od, nullptr, threads, nullptr, whole.data());  // arrives whole every round
-    for (int32_t round = 0; round < max_rounds; ++round) {
+    // One round: the loads with the current shares, next = the shares they give; returns the largest change.
+    auto step = [&]() {
         push_blocks(g, hit, od, ratio.data(), threads, whole.data(), load);
         double change = 0;
         for (int32_t k = 0; k < e; ++k) {
             next[k] = load[k] > capacity[k] ? capacity[k] / load[k] : 1.0;
             change = std::max(change, std::fabs(next[k] - ratio[k]));
         }
-        if (change <= tolerance) {
-            const size_t blocks = (hit.size() + BLOCK - 1) / BLOCK;  // whole blocks: each thread writes its own columns
-            run(std::min<int32_t>(threads, blocks), [&](std::atomic<int32_t>& item) {
-                std::vector<double> arrives(n);  // share of a router's traffic to d that arrives, nearest first
-                for (int32_t b; (size_t)(b = item++) < blocks;)
-                    for (size_t i = b * BLOCK; i < std::min(hit.size(), (b + 1) * BLOCK); ++i) {
-                        const int32_t d = hit[i], *at = g.routers(d), *f = g.starts(d), *h = g.links(d);
-                        arrives[d] = 1;
-                        for (int32_t p = 1; p < reach[d]; ++p) {
-                            double sum = 0;
-                            for (int32_t j = f[p]; j < f[p + 1]; ++j) sum += next[h[j]] * arrives[dst[h[j]]];
-                            arrives[at[p]] = sum / (f[p + 1] - f[p]);
-                            lost[(size_t)at[p] * n + d] = od[(size_t)at[p] * n + d] * (1 - arrives[at[p]]);
-                        }
+        return change;
+    };
+    // Traffic lost per pair with the shares `next`.
+    auto finish = [&]() {
+        const size_t blocks = (hit.size() + BLOCK - 1) / BLOCK;  // whole blocks: each thread writes its own columns
+        run(std::min<int32_t>(threads, blocks), [&](std::atomic<int32_t>& item) {
+            std::vector<double> arrives(n);  // share of a router's traffic to d that arrives, nearest first
+            for (int32_t b; (size_t)(b = item++) < blocks;)
+                for (size_t i = b * BLOCK; i < std::min(hit.size(), (b + 1) * BLOCK); ++i) {
+                    const int32_t d = hit[i], *at = g.routers(d), *f = g.starts(d), *h = g.links(d);
+                    arrives[d] = 1;
+                    for (int32_t p = 1; p < reach[d]; ++p) {
+                        double sum = 0;
+                        for (int32_t j = f[p]; j < f[p + 1]; ++j) sum += next[h[j]] * arrives[dst[h[j]]];
+                        arrives[at[p]] = sum / (f[p + 1] - f[p]);
+                        lost[(size_t)at[p] * n + d] = od[(size_t)at[p] * n + d] * (1 - arrives[at[p]]);
                     }
-            });
+                }
+        });
+    };
+    for (int32_t round = 0; round < max_rounds; ++round) {
+        if (step() <= tolerance) {
+            finish();
             return round + 1;
         }
         std::swap(ratio, next);
     }
-    return -1;
+    const int32_t halve = std::max<int32_t>(1, max_rounds / 2);
+    double alpha = 0.5;
+    for (int32_t round = 0; round < 4 * max_rounds; ++round) {
+        if (round > 0 && round % halve == 0) alpha /= 2;
+        if (step() <= tolerance) {
+            finish();
+            return max_rounds + round + 1;
+        }
+        for (int32_t k = 0; k < e; ++k) ratio[k] += alpha * (next[k] - ratio[k]);
+    }
+    finish();
+    return -5 * max_rounds;
 }
 }  // extern "C"

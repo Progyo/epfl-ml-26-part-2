@@ -10,6 +10,7 @@ with the system compiler); without a compiler the numpy code below gives the sam
 """
 import math
 import operator
+import warnings
 from collections import OrderedDict
 from pathlib import Path
 
@@ -24,7 +25,7 @@ from ntf.data.dataset import NetworkData
 
 DATA = Path(__file__).resolve().parents[3] / "data"
 ABILENE = DATA / "abilene"  # the Abilene files from its readme (X01.gz, A, links, ...), next to the SNDlib download
-ISP = DATA / "isp"  # SURF and SWITCH, from scripts/download_data.sh
+ISP = DATA / "isp"  # SURF and SWITCH, from scripts/prepare_data.sh
 BPS_PER_UNIT = 100 * 8 / 300  # readme: "Unit: (100 bytes / 5 minutes)"
 TOLERANCE, MAX_ROUNDS = 1e-9, 1000
 CACHE_BYTES = 2 ** 30  # memory for saved routings; the least recently used sleep sets go first
@@ -312,6 +313,11 @@ class Simulator:
         each path, and passes capacity / load of it; repeated until those shares stop changing. Later rounds carry
         less than `full`, so only links over capacity in `full` ever drop traffic: paths that avoid them always
         arrive whole and are left out of the loop.
+
+        Deviation (as overload() in fast.cpp): if MAX_ROUNDS plain rounds do not settle, up to 4 * MAX_ROUNDS damped
+        rounds follow (the shares move only alpha of the way, alpha halved every MAX_ROUNDS / 2 rounds), and a step
+        that still does not settle keeps the last shares with a warning instead of raising. A step that settles in
+        the plain rounds is computed exactly as before.
         """
         if "order" in route:  # routed by the C++ backend
             return fast.overload(od, self.capacity, full, route, TOLERANCE, MAX_ROUNDS)
@@ -322,17 +328,36 @@ class Simulator:
         flow = od[pair] * route["share"][hit]  # traffic entering each of those paths
         whole = full - np.bincount(hops.ravel(), np.repeat(flow, hops.shape[1]), minlength=e + 1)[:e]
         ratio = np.ones(e + 1)  # share each link passes
-        for _ in range(MAX_ROUNDS):
+
+        def step(ratio):
             left = np.cumprod(ratio[hops], axis=1)  # share of a path's traffic left after each hop
             before = np.hstack([np.ones((len(flow), 1)), left[:, :-1]])
             load = whole + np.bincount(hops.ravel(), (flow[:, None] * before).ravel(), minlength=e + 1)[:e]
             new = np.ones(e + 1)
             np.divide(self.capacity, load, out=new[:e], where=load > self.capacity)
+            return load, new
+
+        def finish(load, new):
+            arrived = flow * np.cumprod(new[hops], axis=1)[:, -1]
+            return load, np.bincount(pair, flow - arrived, minlength=self.n ** 2)
+
+        for _ in range(MAX_ROUNDS):
+            load, new = step(ratio)
             if np.abs(new - ratio).max() <= TOLERANCE:
-                arrived = flow * np.cumprod(new[hops], axis=1)[:, -1]
-                return load, np.bincount(pair, flow - arrived, minlength=self.n ** 2)
+                return finish(load, new)
             ratio = new
-        raise RuntimeError(f"Pass ratios did not settle within {MAX_ROUNDS} rounds")
+        alpha, halve = 0.5, max(1, MAX_ROUNDS // 2)
+        for i in range(4 * MAX_ROUNDS):
+            if i > 0 and i % halve == 0:
+                alpha /= 2
+            load, new = step(ratio)
+            if np.abs(new - ratio).max() <= TOLERANCE:
+                return finish(load, new)
+            ratio = ratio + alpha * (new - ratio)
+        fast.UNSETTLED += 1
+        warnings.warn(f"Pass ratios did not settle within {5 * MAX_ROUNDS} rounds (plain and damped); using the "
+                      "last ones")
+        return finish(load, new)
 
 
 def _numbers(value, name, shape=None):

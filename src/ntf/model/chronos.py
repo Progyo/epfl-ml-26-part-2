@@ -8,6 +8,8 @@ from ntf.model.base import ForecastingModel
 from ntf.model.utils import default_device, evenly_spaced, scatter_rows, select_rows, series_index
 
 MODEL_ID = "amazon/chronos-2"
+# The Hugging Face revision of MODEL_ID every run of the study used (its main branch since 2026-06-05).
+MODEL_REVISION = "29ec3766d36d6f73f0696f85560a422f50e8498c"
 MODES = ("univariate", "origin_group", "destination_group")
 
 
@@ -16,7 +18,8 @@ def load_pipeline(path_or_id: str | Path = MODEL_ID, device: str | None = None):
     # Have import inside model so that it is not a fixed dependency
     from chronos import Chronos2Pipeline
 
-    pipeline = Chronos2Pipeline.from_pretrained(str(path_or_id), device_map=device or default_device())
+    revision = {"revision": MODEL_REVISION} if str(path_or_id) == MODEL_ID else {}
+    pipeline = Chronos2Pipeline.from_pretrained(str(path_or_id), device_map=device or default_device(), **revision)
     # Checkpoints written by fit() can come back in train mode, which keeps dropout active.
     pipeline.model.eval()
     return pipeline
@@ -134,6 +137,23 @@ class ChronosForecastingModel(ForecastingModel):
         return forecasts.transpose(0, 3, 2, 1)
 
     def _predict(self, context: np.ndarray) -> np.ndarray:
+        return self._predict_levels(context, [self.quantile])[0]
+
+    def predict_quantiles(self, context: np.ndarray, levels) -> dict[float, np.ndarray]:
+        """
+        `predict` at several quantile levels from one pass of the model: {level: (B, steps, N, N)}. Chronos-2 emits
+        all its quantiles at once, so an upper quantile (a forecast that under-predicts less often) costs nothing
+        extra next to the median.
+        """
+        if context.shape[1] < self.context_length:
+            raise ValueError(f"Need {self.context_length} steps of context, got {context.shape[1]}.")
+        if self.graph is None:
+            raise ValueError('Graph has not been set but trying to predict!')
+        forecasts = self._predict_levels(context[:, -self.context_length:], list(levels))
+        mask = self.graph.link_mask
+        return {level: f if mask is None else f * mask for level, f in zip(levels, forecasts)}
+
+    def _predict_levels(self, context: np.ndarray, levels: list[float]) -> list[np.ndarray]:
         import torch
 
         # Convert to (B, G, V, L)
@@ -146,12 +166,12 @@ class ChronosForecastingModel(ForecastingModel):
             quantiles, _ = self.pipeline.predict_quantiles(
                 np.ascontiguousarray(items[begin: begin + per_chunk]),
                 prediction_length=self.steps,
-                quantile_levels=[self.quantile],
+                quantile_levels=levels,
                 batch_size=self.batch_size,
                 context_length=self.context_length,
             )
-            outputs.append(torch.stack(quantiles)[..., 0].float().cpu().numpy())  # (n, V, H)
-        forecasts = np.concatenate(outputs).astype(np.float64).reshape(b, g, v, self.steps)
+            outputs.append(torch.stack(quantiles).float().cpu().numpy())  # (n, V, H, Q)
+        forecasts = np.concatenate(outputs).astype(np.float64).reshape(b, g, v, self.steps, len(levels))
         if not np.isfinite(forecasts).all():
             raise ValueError('Chronos-2 returned a non-finite forecast.')
-        return self._ungroup(forecasts, b)
+        return [self._ungroup(forecasts[..., k], b) for k in range(len(levels))]

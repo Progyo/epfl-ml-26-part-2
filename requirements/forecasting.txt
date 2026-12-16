@@ -1,0 +1,28 @@
+# The forecasting study and the RL forecast inputs (scripts/setup.sh forecasting): the packages of the study's runs, on Linux
+# with an NVIDIA RTX 4090 and Python 3.13.18. torch 2.15.0's Linux wheel is built for CUDA 13, so the machine's NVIDIA
+# driver must support CUDA 13.0 or newer. Chronos-2 is pinned to one Hugging Face revision in ntf.model.chronos.
+numpy==2.5.3
+pandas==3.1.1
+pyarrow==26.0.1
+scipy==1.18.1
+networkx==3.7
+torch==2.15.0
+chronos-forecasting==2.3.2
+transformers==5.23.0
+accelerate==1.15.0
+peft==0.21.3
+huggingface-hub==2.4.0
+safetensors==0.8.0
+einops==0.8.2
+scikit-learn==1.9.1
+gymnasium==1.4.0
+stable-baselines3==2.9.2
+cloudpickle==3.1.2
+h5py==3.16.0
+tqdm==4.70.1
+joblib==1.6.0
+tables==3.11.1  # PyTables: Abilene's HDF5 file (ntf.data.abilene, for ntf.evaluation.literature)
+datasets==5.2.0  # granite-tsfm's own dependencies (it is installed with --no-deps, see below)
+Deprecated==3.0.1
+# granite-tsfm==0.3.12 (TTM) is installed separately with --no-deps (scripts/setup.sh): it pins torch<2.12, while it
+# runs on torch 2.15.

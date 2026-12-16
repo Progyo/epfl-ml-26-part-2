@@ -85,6 +85,11 @@ class SeriesScaler:
 
     ``minmax`` maps each series' training range to [0, 1]. ``log_standard`` takes log1p of non-negative traffic and
     standardizes it. ``log`` only takes log1p. ``standard`` only standardizes. ``none`` is the identity.
+
+    A series that is constant over the whole training split (e.g. an OD pair that never carries traffic) is forecast
+    as that constant by `inverse`, whatever the model outputs. Without this, the fallback scale of 1 turns a small
+    output on such a cell into a large forecast: on SWITCH's OD matrix, where about a quarter of the cells are zero
+    throughout training, ODformer's forecasts on those cells alone made up over 90% of its OD error.
     """
 
     METHODS = ('minmax', 'log_standard', 'log', 'standard', 'none')
@@ -94,6 +99,7 @@ class SeriesScaler:
             raise ValueError(f'Unknown scaling {method!r}; use one of {self.METHODS}.')
         self.method = method
         self.shift = self.scale = None
+        self.constant = self.constant_value = None
 
     def fit(self, values: np.ndarray) -> SeriesScaler:
         base = self._pre(values)
@@ -103,6 +109,9 @@ class SeriesScaler:
         else:
             self.shift = np.nanmean(base, axis=0)
             span = np.nanstd(base, axis=0)
+        spread = np.nanstd(base, axis=0) if self.method == 'minmax' else span
+        self.constant = ~(np.isfinite(spread) & (spread > 1e-12))
+        self.constant_value = np.where(self.constant, np.nan_to_num(np.nanmean(values, axis=0)), 0.0)
         if self.method in ('none', 'log'):
             self.shift, span = np.zeros_like(self.shift), np.ones_like(span)
         self.scale = np.where(np.isfinite(span) & (span > 1e-12), span, 1.0)
@@ -114,7 +123,11 @@ class SeriesScaler:
 
     def inverse(self, values: np.ndarray) -> np.ndarray:
         base = values * self.scale + self.shift
-        return np.expm1(np.minimum(base, 700.0)) if self.method in ("log_standard", "log") else base
+        # The log methods transform traffic clipped at 0, so their inverse maps back into [0, inf) (as exp does for the
+        # natural log of the papers); expm1 of a negative output would be a negative forecast.
+        out = np.expm1(np.clip(base, 0.0, 700.0)) if self.method in ("log_standard", "log") else base
+        constant = getattr(self, 'constant', None)  # None for scalers saved before the guard existed
+        return out if constant is None else np.where(constant, self.constant_value, out)
 
     def _pre(self, values):
         return np.log1p(np.clip(values, 0.0, None)) if self.method in ("log_standard", "log") else values

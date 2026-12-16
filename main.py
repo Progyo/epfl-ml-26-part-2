@@ -1,35 +1,84 @@
-# Builds the forecasting dataset from SWITCH and SURF
-from ntf.data.dataset import NetworkData
-from ntf.data.isp import calendar_features, load_surf, load_switch
-from ntf.data.loader import clean
-from ntf.data.traffic_matrix import estimate_traffic_matrix
+"""
+Reproduces the project's results (see README.md). Every step is a module of src/ntf that also runs on its own.
 
-TRAIN_FRAC = 0.7  # gap-fill profiles use only this first part of the time axis
-STEPS_PER_WEEK = 7 * 24 * 12
+    python main.py data switch surf      build data/isp/<network>_* from the downloaded SWITCH / SURF files
+    python main.py forecast list         the forecasting study's jobs: id, name, command
+    python main.py forecast train ID     run one job (train, validate, test); a finished job is skipped
+    python main.py forecast score ID     score the saved model of a finished (or downloaded) job again
+    python main.py rl list | train ID | score ID       the SWITCH link-sleep sweep
+    python main.py hypnos list | train ID              Hypnos with perfect lookahead and with forecasts
+    python main.py results               every table (RESULTS.md) and figure, from the saved results
 
-NETWORKS = {
-    "switch": dict(
-        load=load_switch, folder="data/isp/SWITCH", tz="Europe/Zurich",
-        holidays=["2024-01-01", "2024-01-02"],  # New Year, Berchtoldstag
-        # Swiss universities (EPFL exams 15 Jan - 3 Feb, ETH/UZH until mid-Feb; spring lectures from 19 Feb).
-        # Before 15 Jan = Christmas break.
-        phases={"exams": ("2024-01-15", "2024-02-16"), "lectures": ("2024-02-19", "2024-06-01")}),
-    "surf": dict(
-        load=load_surf, folder="data/isp/SURF", tz="Europe/Amsterdam",
-        holidays=["2024-04-01"],  # Easter Monday
-        phases={}),
-}
+`ids` (e.g. python main.py rl ids) prints a part's job ids, one per line, in the order scripts/slurm runs them.
+"""
+import argparse
+import os
+import subprocess
+import sys
+from pathlib import Path
 
-for name, cfg in NETWORKS.items():
-    raw, links = cfg["load"](cfg["folder"])
-    empty = raw.columns[raw.isna().all()]  # no measurement at either end, ever, to drop
-    raw, links = raw.drop(columns=empty), links[~links.link.isin(empty)]
+ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT / "src"))  # also without `pip install -e .`
 
-    measured = raw.notna().mean(axis=1)
-    raw = raw[raw.index >= measured.index[measured >= 0.5][0]]
+from ntf import jobs
 
-    loads, _ = clean(raw, raw.index[int(TRAIN_FRAC * len(raw))], STEPS_PER_WEEK)
 
-    calendar = calendar_features(loads.index, cfg["tz"], cfg["holidays"], cfg["phases"])
-    od = estimate_traffic_matrix(loads, links)  # tomogravity per step, as Hypnos: tens of minutes per network
-    NetworkData(loads, raw.isna(), links, calendar, od).save(f"data/isp/{name}")
+def run(part: str, job: jobs.Job, score: bool, force: bool) -> int:
+    """Runs a job as `python -m module args` from the repo folder, its output also written to logs/<part>/."""
+    if not score and (ROOT / job.done).exists() and not force:
+        print(f"{job.name}: finished already ({job.done}); --force runs it again")
+        return 0
+    log = ROOT / "logs" / part / f"{job.id}-{job.name}{'-score' if score else ''}.log"
+    log.parent.mkdir(parents=True, exist_ok=True)
+    command = [sys.executable, "-u"] + job.command(score)[1:]
+    print(f"{job.name}: {' '.join(job.command(score))}  (log: {log.relative_to(ROOT)})", flush=True)
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join(filter(None, [str(ROOT / "src"), os.environ.get("PYTHONPATH")])))
+    with open(log, "w") as handle:
+        process = subprocess.Popen(command, cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                   text=True)
+        for line in process.stdout:
+            sys.stdout.write(line)
+            handle.write(line)
+        return process.wait()
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="part", required=True)
+    data = sub.add_parser("data", help="build data/isp/<network>_* (scripts/prepare_data.sh runs it)")
+    data.add_argument("networks", nargs="*", choices=["switch", "surf"], default=["switch", "surf"])
+    for part in jobs.PARTS:
+        q = sub.add_parser(part)
+        q.add_argument("command", choices=["list", "ids", "train", "score"])
+        q.add_argument("id", nargs="?", type=int)
+        q.add_argument("--force", action="store_true", help="train: run a finished job again")
+    sub.add_parser("results", help="every table and figure, from the saved results")
+    a = p.parse_args()
+
+    if a.part == "data":
+        from ntf.data.isp import build
+        for name in a.networks:
+            build(name, str(ROOT / "data" / "isp"))
+        return 0
+    if a.part == "results":
+        from ntf import results
+        results.main()
+        return 0
+    if a.command == "list":
+        for job in jobs.PARTS[a.part]():
+            state = "done" if (ROOT / job.done).exists() else "    "
+            print(f"{job.id:5d} {state} {job.name:45s} {' '.join(job.command())}")
+        return 0
+    if a.command == "ids":
+        print("\n".join(str(job.id) for job in jobs.PARTS[a.part]()))
+        return 0
+    if a.id is None:
+        p.error(f"{a.part} {a.command} needs a job id (python main.py {a.part} list)")
+    job = jobs.find(a.part, a.id)
+    if a.command == "score" and job.score is None:
+        p.error(f"{job.name} has no saved model to score; train runs it")
+    return run(a.part, job, a.command == "score", a.force)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

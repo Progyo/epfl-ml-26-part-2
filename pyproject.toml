@@ -2,7 +2,7 @@
 [project]
 name = "NetworkTrafficForecast"
 version = "0.0.1"
-dependencies = ["numpy", "pandas", "pyarrow", "scipy", "networkx"]
+dependencies = ["numpy", "pandas", "pyarrow", "scipy", "networkx", "torch", "chronos-forecasting>=2.0", "gymnasium>=1.4.0", "stable-baselines3>=2.9.2", "cloudpickle", "torch_geometric", "tables"]
 requires-python = ">=3.12"
 authors = [
   {name = "Nadim Adham", email = "nadham@ethz.ch"},
