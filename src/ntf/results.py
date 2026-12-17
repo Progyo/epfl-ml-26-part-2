@@ -5,7 +5,8 @@ training): the SWITCH link-sleep sweep (experiments/rl_runs/switch-sweep), the H
 literature (experiments/literature), as ntf.jobs writes them or the results archive unpacks them (README). Numbers
 only, no interpretation.
 
-    python main.py results     # -> experiments/results/RESULTS.md, forecast_decision.pdf and .csv
+    python main.py results     # -> experiments/results/RESULTS.md, forecast_decision.pdf and .csv,
+                               #    appendix_*.pdf and .csv (appendix_figures)
 """
 import argparse
 import datetime
@@ -779,10 +780,333 @@ def figure(out: Path, delays: list[str], metric: str = "lost", width: float = 3.
 
 
 
+# --------------------------------------------------------------------------------------- the appendix figures
+
+# The look of the report's main-text figures: STIX serif at 6.5 pt (titles 7 pt), the plotted quantity in grey above
+# the axes instead of a rotated y label, a hairline grid, and one colour per controller or forecast input, the same in
+# every figure (Hypnos alone grey, Chronos q0.9 blue, Chronos q0.5 ochre, perfect forecasts lavender, PPO teal).
+INK, AXIS, HAIR = "#191919", "#7a7a7a", "#cccccc"
+C_HYPNOS, C_Q90, C_Q50, C_ORACLE, C_PPO = "#4d4d4d", "#2c6fb0", "#c27a26", "#9d82c9", "#2a9d7f"
+APPENDIX_RC = {"font.family": "serif", "font.serif": ["STIXGeneral", "Times New Roman", "DejaVu Serif"],
+               "mathtext.fontset": "stix", "font.size": 6.5, "axes.titlesize": 7, "axes.labelsize": 7,
+               "xtick.labelsize": 6.5, "ytick.labelsize": 6.5, "legend.fontsize": 6.5, "pdf.fonttype": 42,
+               "ps.fonttype": 42, "text.color": INK, "axes.labelcolor": INK, "hatch.linewidth": 0.5}
+INPUT_LABELS = {"5min": "5 min", "1h": "1 h", "1d": "1 d", "all": "All three", "oracle": "Perfect"}
+
+
+def _panel(ax, title: str | None = None, quantity: str | None = None, grid: str = "y", dx: float = -10,
+           reserve: bool = False) -> None:
+    """Main-text look: no top or right spine, hairline grid, `quantity` in grey above the axes, `title` above it
+    (both `dx` points left of the axes; `reserve`: leave the quantity's line empty, so titles in a row line up)."""
+    ax.grid(axis=grid, color=HAIR, lw=0.3)
+    ax.set_axisbelow(True)
+    for side in ("top", "right"):
+        ax.spines[side].set_visible(False)
+    for side in ("left", "bottom"):
+        ax.spines[side].set(color=AXIS, linewidth=0.6)
+    ax.tick_params(colors=AXIS, labelcolor=INK, length=2.5, width=0.5)
+    y = 5
+    if quantity:
+        ax.annotate(quantity, (0, 1), xycoords="axes fraction", xytext=(dx, y), textcoords="offset points",
+                    ha="left", va="bottom", color=AXIS, fontsize=6.5)
+    if quantity or reserve:
+        y += 10
+    if title:
+        ax.annotate(title, (0, 1), xycoords="axes fraction", xytext=(dx, y), textcoords="offset points",
+                    ha="left", va="bottom", color=INK, fontsize=7)
+
+
+def _p(x: pd.Series) -> str:
+    p = pval(x)
+    return "p –" if np.isnan(p) else "p < 0.001" if p < 0.001 else f"p = {p:.2f}" if p >= 0.01 else f"p = {p:.3f}"
+
+
+def _symlog(ax, linthresh: float, ticks: list[float], axis: str = "y") -> None:
+    """Symmetric log axis (linear within ±linthresh) with `ticks` written out, minus signs typeset."""
+    from matplotlib.ticker import NullLocator
+
+    (ax.set_yscale if axis == "y" else ax.set_xscale)("symlog", linthresh=linthresh, linscale=0.6)
+    labels = [f"{t:g}".replace("-", "−") for t in ticks]
+    (ax.set_yticks if axis == "y" else ax.set_xticks)(ticks, labels)
+    (ax.yaxis if axis == "y" else ax.xaxis).set_minor_locator(NullLocator())
+
+
+def _forecast_inputs(f: pd.DataFrame, plt) -> tuple:
+    """PPO with each forecast input against PPO without forecasts: test reward difference of every run matched on
+    delays, scale and seed (64×64 MLP). Top row: the delays with every input; bottom row: the short delays, run with
+    all three Chronos inputs and with perfect forecasts only."""
+    main_ = f[f.group == "main"]
+    every = ["0/0", "10/15", "10/60"]
+    short = [d for d in DELAY_ORDER if d not in every]
+    fig = plt.figure(figsize=(7.0, 3.9))
+    rows = fig.add_gridspec(2, 1, hspace=1.05, left=0.06, right=0.99, top=0.9, bottom=0.17)
+    top, bottom = rows[0].subgridspec(1, 3, wspace=0.08), rows[1].subgridspec(1, 5, wspace=0.12)
+    axes = [fig.add_subplot(top[0, i]) for i in range(3)] + [fig.add_subplot(bottom[0, i]) for i in range(5)]
+    rng = np.random.default_rng(0)
+    records = []
+    for k, (ax, d) in enumerate(zip(axes, every + short)):
+        w = main_[main_.delays == d].pivot_table(index=["scale", "seed"], columns="forecasts", values="ppo_rew")
+        cats = [c for c in INPUT_LABELS if c in w.columns]
+        labels = []
+        for i, c in enumerate(cats):
+            r = (w[c] - w["none"]).dropna()
+            ax.scatter(i + rng.uniform(-0.17, 0.17, len(r)), r, s=9, color=C_ORACLE if c == "oracle" else C_Q90,
+                       edgecolor="white", linewidth=0.3, zorder=3, clip_on=False)
+            ax.hlines(r.median(), i - 0.3, i + 0.3, color=INK, lw=1.2, zorder=4)
+            labels.append(f"{INPUT_LABELS[c]}\n{_p(r)}")
+            records += [{"delays": d, "forecasts": c, "scale": sc, "seed": s, "delta_reward": v,
+                         "median": r.median(), "p": pval(r)} for (sc, s), v in r.items()]
+        ax.axhline(0, color=AXIS, lw=0.6, zorder=1)
+        ax.set_xticks(range(len(cats)), labels, fontsize=6)
+        ax.set_xlim(-0.6, len(cats) - 0.4)
+        _symlog(ax, 1, [-10, -1, 0, 1, 10])
+        ax.set_ylim(-30, 30)
+        first = k in (0, len(every))
+        _panel(ax, f"({'abcdefgh'[k]}) {delay_title(d).capitalize()}",
+               "Δ reward per step vs. no forecasts" if first else None, reserve=True)
+        if not first:
+            ax.tick_params(labelleft=False)
+    from matplotlib.lines import Line2D
+    handles = [Line2D([], [], ls="", marker="o", ms=3.5, color=C_Q90, mec="white", mew=0.3),
+               Line2D([], [], ls="", marker="o", ms=3.5, color=C_ORACLE, mec="white", mew=0.3),
+               Line2D([], [], color=INK, lw=1.2)]
+    fig.legend(handles, ["Chronos q0.9 forecasts (one run per scale and seed)", "Perfect forecasts",
+                         "Median over runs"], loc="lower center", ncol=3, frameon=False, bbox_to_anchor=(0.5, 0))
+    return fig, records
+
+
+def _reward_settings(f: pd.DataFrame, h: pd.DataFrame, plt) -> tuple:
+    """Reward settings and forecast quantile at the reference point (delays 10/15, scales ×2 and ×3, all three
+    forecast inputs): links asleep, traffic lost and link state changes of each run on the test period, with Hypnos
+    alone and the clone of Hypnos as references. Reward is left out: it is not comparable across λ."""
+    ref = f[(f.delays == "10/15") & f.scale.isin([2, 3])]
+    main_all = ref[(ref.group == "main") & (ref.forecasts == "all")]
+    ppo = dict(marker="^", color=C_PPO, edgecolor="white", linewidth=0.3, s=16)
+    rows = [  # (label, runs or None for Hypnos, metric prefix, style)
+        ("Hypnos alone", None, None, dict(marker="x", color=C_HYPNOS, linewidth=0.8, s=14)),
+        ("Clone of Hypnos", main_all, "bc", dict(marker="s", facecolor="white", edgecolor=C_HYPNOS, linewidth=0.6,
+                                                 s=12)),
+        (r"PPO (default: $\lambda=1000$, flap 12, q0.9)", main_all, "ppo", ppo),
+        ("PPO, forecasts at q0.5", ref[(ref.group == "main") & (ref.forecasts == "all-q50")], "ppo", ppo),
+        (r"PPO, $\lambda=100$", ref[ref.group == "lam100"], "ppo", ppo),
+        (r"PPO, $\lambda=10^4$", ref[ref.group == "lam10000"], "ppo", ppo),
+        (r"PPO, $\lambda=10^5$", ref[ref.group == "lam100000"], "ppo", ppo),
+        ("PPO, no flap penalty", ref[ref.group == "flap0"], "ppo", ppo),
+    ]
+    metrics = [("asleep", "asleep", "Links asleep (%)"), ("lost", "lost_pct", "Traffic lost (%)"),
+               ("sw", "switches", "Link state changes")]
+    hyp = h[(h.delays == "10/15") & (h.controller == "Hypnos")]
+    fig, axes = plt.subplots(2, 3, figsize=(7.0, 3.5), sharey=True,
+                             gridspec_kw={"hspace": 0.5, "wspace": 0.12, "left": 0.25, "right": 0.99, "top": 0.9,
+                                          "bottom": 0.04})
+    records = []
+    for r_, scale in enumerate([2, 3]):
+        for c, (short, hcol, name) in enumerate(metrics):
+            ax = axes[r_, c]
+            for i, (label, runs, prefix, st) in enumerate(rows):
+                y = len(rows) - 1 - i
+                if runs is None:
+                    v = hyp.loc[hyp.scale == scale, hcol].to_numpy()
+                else:
+                    v = runs.loc[runs.scale == scale, f"{prefix}_{short}"].dropna().to_numpy()
+                ax.scatter(v, np.full(len(v), y), zorder=3, clip_on=False, **st)
+                if len(v) > 1:
+                    ax.plot([np.median(v)] * 2, [y - 0.32, y + 0.32], color=INK, lw=1.0, zorder=4)
+                records += [{"scale": scale, "metric": name, "setting": label, "value": x} for x in v]
+            if short == "sw":
+                ax.set_xscale("log")
+            ax.set_yticks(range(len(rows)), [r[0] for r in rows][::-1])
+            ax.set_ylim(-0.6, len(rows) - 0.4)
+            _panel(ax, f"({'abcdef'[3 * r_ + c]}) {name}, traffic ×{scale}", grid="x", dx=0)
+    return fig, records
+
+
+def _policy_size(f: pd.DataFrame, plt) -> tuple:
+    """Larger MLPs against the 64×64 MLP: test difference of every run matched on delays, scale, forecast input and
+    seed, as a box (quartiles, whiskers at 1.5 IQR) over the runs."""
+    mlp = f[f.variant == "main"]
+    w = mlp.pivot_table(index=["delays", "scale", "forecasts", "seed"], columns="hidden", values=["ppo_rew", "ppo_lost"])
+    sizes = [s for s in SIZE_ORDER[1:] if s in w["ppo_rew"].columns]
+    fig, axes = plt.subplots(1, 2, figsize=(3.4, 2.2), gridspec_kw={"wspace": 0.45, "left": 0.12, "right": 0.99,
+                                                                     "top": 0.82, "bottom": 0.25})
+    rng = np.random.default_rng(0)
+    records = []
+    for k, (ax, col, quantity, lin, ticks) in enumerate(zip(
+            axes, ["ppo_rew", "ppo_lost"], ["Δ per step, larger − 64×64", "Δ percentage points, larger − 64×64"],
+            [1, 0.1],
+            [[-100, -10, -1, 0, 1, 10], [-1, -0.1, 0, 0.1, 1, 10]])):
+        data = [(w[col][s] - w[col]["64x64"]).dropna() for s in sizes]
+        ax.boxplot(data, positions=range(len(sizes)), widths=0.5, showfliers=False, whis=1.5,
+                   medianprops=dict(color=INK, lw=1.2), boxprops=dict(color=AXIS, lw=0.6),
+                   whiskerprops=dict(color=AXIS, lw=0.6), capprops=dict(color=AXIS, lw=0.6))
+        for i, r in enumerate(data):
+            ax.scatter(i + rng.uniform(-0.2, 0.2, len(r)), r, s=4, color=C_PPO, alpha=0.6, linewidth=0, zorder=3)
+            records += [{"quantity": quantity, "hidden": sizes[i], "delays": dl, "scale": sc, "forecasts": fo,
+                         "seed": se, "delta": v, "median": r.median(), "p": pval(r)} for (dl, sc, fo, se), v in r.items()]
+        ax.axhline(0, color=AXIS, lw=0.6, zorder=1)
+        ax.set_xticks(range(len(sizes)), [f"{s.replace('x', '×')}\n{len(r)} pairs\n{_p(r)}"
+                                          for s, r in zip(sizes, data)], fontsize=5.5)
+        _symlog(ax, lin, ticks)
+        _panel(ax, f"({'ab'[k]}) {('Reward', 'Traffic lost')[k]}", quantity)
+    return fig, records
+
+
+def _init_gnn(f: pd.DataFrame, h: pd.DataFrame, plt) -> tuple:
+    """(a) Validation reward per step during PPO at delays 10/15, ×2, no forecasts, one line per seed: the 64×64 MLP
+    started from the clone of Hypnos, the same MLP from random weights, and the GATv2 policy started from its clone.
+    (b) Test links asleep and traffic lost of every run from scratch (delays 0/0, 10/15, 10/60, every scale, no
+    forecasts), of the runs from the clone in the same cells, of every finished GATv2 run, and of Hypnos alone."""
+    from matplotlib.ticker import NullLocator
+
+    cell = (f.delays == "10/15") & (f.scale == 2) & (f.forecasts == "none")
+    styles = {"main": ("PPO, MLP from the clone", C_PPO, "^"), "scratch": ("PPO, MLP from scratch", C_Q50, "s"),
+              "pyg": ("PPO, GATv2 from its clone", C_ORACLE, "D")}
+    fig, axes = plt.subplots(1, 2, figsize=(7.0, 2.5), gridspec_kw={"wspace": 0.18, "left": 0.06, "right": 0.99,
+                                                                     "top": 0.84, "bottom": 0.27})
+    records = []
+    ax = axes[0]
+    for group, (label, colour, marker) in styles.items():
+        for _, run in f[cell & (f.group == group)].iterrows():
+            z = np.load(SWEEP / run.dir / "evaluations.npz")
+            v = z["results"][:, 0] / z["ep_lengths"][:, 0]
+            ax.plot(z["timesteps"], v, color=colour, lw=0.9, clip_on=False, zorder=3)
+            ax.plot(z["timesteps"][-1:], v[-1:], color=colour, marker=marker, ms=3.2, mec="white", mew=0.3,
+                    ls="", label=label, clip_on=False, zorder=4)
+            records += [{"panel": "validation", "series": label, "seed": run.seed, "steps": t, "value": x}
+                        for t, x in zip(z["timesteps"], v)]
+    ax.set_xscale("log")
+    ax.set_xlim(1.5e4, 1.2e6)
+    ax.set_xticks([2e4, 5e4, 1e5, 2e5, 5e5, 1e6], ["20k", "50k", "100k", "200k", "500k", "1M"])
+    ax.xaxis.set_minor_locator(NullLocator())
+    _symlog(ax, 1, [-100, -20, -10, -5, -2, -1, 0])
+    ax.set_ylim(-120, 0.5)
+    ax.set_xlabel("Training steps (marker: last validation)")
+    _panel(ax, "(a) Training, delays 10/15 min, traffic ×2, no forecasts", "Validation reward per step")
+
+    ax = axes[1]
+    sc = f[f.group == "scratch"]
+    cells = set(zip(sc.delays, sc.scale))
+    clone = f[(f.group == "main") & (f.forecasts == "none") & np.array([c in cells for c in zip(f.delays, f.scale)])]
+    hyp = h[(h.controller == "Hypnos") & np.array([c in cells for c in zip(h.delays, h.scale)])]
+    ax.scatter(hyp.asleep, hyp.lost_pct, marker="x", color=C_HYPNOS, s=14, linewidth=0.8, label="Hypnos alone",
+               zorder=3)
+    records += [{"panel": "test", "series": "Hypnos alone", "delays": r.delays, "scale": r.scale,
+                 "asleep": r.asleep, "lost": r.lost_pct} for r in hyp.itertuples()]
+    for group, runs in (("main", clone), ("scratch", sc), ("pyg", f[f.group == "pyg"])):
+        label, colour, marker = styles[group]
+        ax.scatter(runs.ppo_asleep, runs.ppo_lost, marker=marker, color=colour, s=14, edgecolor="white",
+                   linewidth=0.3, label=label, zorder=4, clip_on=False)
+        records += [{"panel": "test", "series": label, "delays": r.delays, "scale": r.scale, "seed": r.seed,
+                     "forecasts": r.forecasts, "asleep": r.ppo_asleep, "lost": r.ppo_lost} for r in runs.itertuples()]
+    _symlog(ax, 1, [0, 0.5, 1, 2, 5, 10, 20, 50])
+    ax.set_ylim(0, 60)
+    ax.set_xlim(-1, 42)
+    ax.set_xlabel("Links asleep (%)")
+    _panel(ax, "(b) Test, delays 0/0, 10/15, 10/60, every traffic scale", "Traffic lost (%)", grid="both")
+
+    handles, labels = axes[1].get_legend_handles_labels()
+    fig.legend(handles, labels, loc="lower center", ncol=4, frameon=False, bbox_to_anchor=(0.5, 0))
+    return fig, records
+
+
+def _forecast_models(fc: pd.DataFrame, plt) -> tuple:
+    """Forecasting study on SWITCH: WAPE on the link loads of every model, forecasting the link loads directly or the
+    OD matrix mapped onto the links, one panel per step length (horizon one hour); dotted: persistence (links)."""
+    models = [m for m in FC_MODELS if m in set(fc.model)]
+    fig, axes = plt.subplots(1, 3, figsize=(7.0, 2.3), sharey=True, sharex=True,
+                             gridspec_kw={"wspace": 0.1, "left": 0.11, "right": 0.99, "top": 0.84, "bottom": 0.27})
+    records = []
+    for k, (ax, minutes) in enumerate(zip(axes, (5, 10, 60))):
+        sub = fc[fc.minutes == minutes].pivot_table(index="model", columns="form", values="wape", aggfunc="first")
+        for i, m in enumerate(models):
+            y = len(models) - 1 - i
+            link, od = (sub.loc[m].get(form, np.nan) if m in sub.index else np.nan for form in ("link", "od"))
+            if np.isfinite(link) and np.isfinite(od):
+                ax.plot([link, od], [y, y], color=HAIR, lw=1.2, zorder=2)
+            ax.scatter([link], [y], marker="o", color=C_Q90, s=16, edgecolor="white", linewidth=0.3, zorder=3,
+                       label="Forecast link loads")
+            ax.scatter([od], [y], marker="s", color=C_Q50, s=14, edgecolor="white", linewidth=0.3, zorder=3,
+                       label="Forecast OD matrix, map onto links")
+            records += [{"minutes": minutes, "model": FC_MODELS[m], "form": form, "wape": v}
+                        for form, v in (("link", link), ("od", od)) if np.isfinite(v)]
+        ax.axvline(sub.loc["persistence", "link"], color=AXIS, lw=0.6, ls=":", zorder=1)
+        ax.set_yticks(range(len(models)), [FC_MODELS[m] for m in models][::-1])
+        ax.set_ylim(-0.6, len(models) - 0.4)
+        ax.set_xlabel("WAPE on link loads (%)")
+        _panel(ax, f"({'abc'[k]}) {minutes}-minute steps", grid="x", dx=0)
+    handles, labels = axes[0].get_legend_handles_labels()
+    keep = dict(zip(labels, handles))
+    fig.legend(keep.values(), keep.keys(), loc="lower center", ncol=2, frameon=False, bbox_to_anchor=(0.5, 0))
+    return fig, records
+
+
+def _quantiles(fc: pd.DataFrame, plt) -> tuple:
+    """Chronos-2 on SWITCH (5-minute steps, horizon one hour) scored at four quantile levels of one forecast: WAPE
+    split into under- and over-forecast, and the weighted quantile loss at 0.9 (all in % of the actual traffic)."""
+    levels = FC_QUANTILES
+    fig, axes = plt.subplots(1, 2, figsize=(3.4, 2.3), sharey=True,
+                             gridspec_kw={"wspace": 0.12, "left": 0.1, "right": 0.99, "top": 0.82, "bottom": 0.3})
+    records = []
+    for k, (ax, form, title) in enumerate(zip(axes, ("link", "od"), ("Forecast link loads", "Forecast OD matrix"))):
+        row = fc[(fc.minutes == 5) & (fc.form == form) & (fc.model == "chronos")].iloc[0]
+        x = np.arange(len(levels))
+        under = np.array([row[f"q{q} under"] for q in levels])
+        over = np.array([row[f"q{q} over"] for q in levels])
+        wql = np.array([row[f"q{q} wQL 0.9"] for q in levels])
+        ax.bar(x, under, 0.6, color=C_Q90, edgecolor="white", linewidth=0.5, label="Under-forecast")
+        ax.bar(x, over, 0.6, bottom=under, facecolor="white", edgecolor=C_Q90, hatch="/////", linewidth=0.6,
+               label="Over-forecast")
+        ax.plot(x, wql, color=INK, marker="D", ms=2.8, lw=0.9, label="Quantile loss at 0.9", zorder=4)
+        records += [{"form": form, "quantile": q, "under": u, "over": o, "wape": u + o, "wql_90": w}
+                    for q, u, o, w in zip(levels, under, over, wql)]
+        ax.set_xticks(x, levels)
+        ax.set_xlabel("Quantile level")
+        _panel(ax, f"({'ab'[k]}) {title}", "Error (% of traffic)" if k == 0 else None, reserve=True)
+    handles, labels = axes[0].get_legend_handles_labels()
+    handles, labels = handles[1:] + handles[:1], labels[1:] + labels[:1]
+    fig.legend(handles, labels, loc="lower center", ncol=3, frameon=False, bbox_to_anchor=(0.5, 0),
+               columnspacing=1.0, handlelength=1.5)
+    return fig, records
+
+
+def appendix_figures(out: Path = OUT) -> None:
+    """
+    The appendix figures of the ablations on SWITCH, each <out>/appendix_<name>.pdf (vector, fonts embedded) and
+    .csv (every number plotted): forecast_inputs (PPO with each forecast input against none), reward_settings (λ,
+    flap penalty and forecast quantile at the reference point), policy_size (larger MLPs against 64×64), init_gnn
+    (PPO without cloning Hypnos, and the GATv2 policy), forecast_models (every forecasting model, link loads against
+    OD matrix, per step length) and quantiles (Chronos-2 at quantile levels 0.5 to 0.95).
+    """
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    d = load()
+    f = d[d.done].copy()
+    h = hypnos()
+    fc = forecast_runs()
+    fc = fc[fc.network == "switch"]
+    out.mkdir(parents=True, exist_ok=True)
+    with plt.rc_context(APPENDIX_RC):
+        for name, (fig, records) in (("forecast_inputs", _forecast_inputs(f, plt)),
+                                     ("reward_settings", _reward_settings(f, h, plt)),
+                                     ("policy_size", _policy_size(f, plt)),
+                                     ("init_gnn", _init_gnn(f, h, plt)),
+                                     ("forecast_models", _forecast_models(fc, plt)),
+                                     ("quantiles", _quantiles(fc, plt))):
+            path = out / f"appendix_{name}"
+            fig.savefig(path.with_suffix(".pdf"), bbox_inches="tight", pad_inches=0.02)
+            pd.DataFrame(records).to_csv(path.with_suffix(".csv"), index=False)
+            plt.close(fig)
+            print(f"wrote {path.with_suffix('.pdf')} and .csv")
+
+
 def main() -> None:
     report()
     figure(OUT / "forecast_decision", ["10/60"])  # one column
     figure(OUT / "forecast_decision_wide", ["0/0", "10/15", "10/60"], width=7.0)  # full width
+    appendix_figures()
 
 
 if __name__ == "__main__":
