@@ -5,8 +5,10 @@ training): the SWITCH link-sleep sweep (experiments/rl_runs/switch-sweep), the H
 literature (experiments/literature), as ntf.jobs writes them or the results archive unpacks them (README). Numbers
 only, no interpretation.
 
-    python main.py results     # -> experiments/results/RESULTS.md, forecast_decision.pdf and .csv,
-                               #    appendix_*.pdf and .csv (appendix_figures)
+    python main.py results     # -> experiments/results/RESULTS.md and every figure of the report, each as .pdf
+                               #    (for LaTeX) and .csv (every number plotted): fig_traffic (dataset),
+                               #    forecast_decision (forecast error and Hypnos with forecasts), controllers (every
+                               #    controller per delay setting), ppo (sleep vs. loss, stability) and appendix_*
 """
 import argparse
 import datetime
@@ -627,166 +629,18 @@ def report() -> None:
 
 
 
-# ------------------------------------------------------------------------------------------------- the figure
+# ----------------------------------------------------------------------------------------------- figure style
 
-FIGURE_METRICS = {"lost": ("lost_pct", "Demand lost (%)"), "reward": ("reward", "Reward per step"),
-           "asleep": ("asleep", "Cables asleep (%)")}
-
-# Categorical slots 1-3 of the dataviz reference palette (validated all-pairs, light mode) for the forecast inputs,
-# greys for the two references; markers and dashes separate every line without colour too.
-TEXT, MUTED, GRID = "#191919", "#666666", "#e6e6e6"
-Q90, Q50, PERFECT = "#257de0", "#f47230", "#00b894"
-LINES = [  # (controller in the CSVs, legend label, style)
-    ("Hypnos, Chronos q0.9 forecasts", "Hypnos + Chronos q0.9", dict(color=Q90, marker="o", lw=2.0, zorder=5)),
-    ("Hypnos, Chronos q0.5 forecasts", "Hypnos + Chronos q0.5", dict(color=Q50, marker="s", lw=1.5, zorder=4)),
-    ("Hypnos, oracle forecasts", "Hypnos + perfect forecast", dict(color=PERFECT, marker="^", lw=1.5, zorder=3)),
-    # the two references are drawn thin and on top, so they stay visible where they coincide with a forecast line
-    # (Hypnos alone with q0.5, perfect lookahead with q0.9)
-    ("Hypnos", "Hypnos alone", dict(color=MUTED, marker="x", lw=1.0, zorder=4.5)),
-    ("Hypnos, perfect lookahead", "Perfect lookahead", dict(color=TEXT, marker=None, lw=0.9, ls="--", zorder=6)),
-]
-
-
-def forecast_error() -> pd.DataFrame:
-    """Under / over / total error (% of actual traffic) of the next-5-minute forecast on the test period: persistence
-    (the load at t, row t - 1 of the oracle file, whose row t holds t + 1), the q0.5 file and the q0.9 file."""
-    oracle = np.load(ORACLE, mmap_mode="r")
-    actual = oracle[TEST[0]:TEST[1], 0].astype(np.float64)
-    forecasts = {"Load at $t$": oracle[TEST[0] - 1:TEST[1] - 1, 0]}
-    forecasts |= {label: np.load(chronos_file("5min", level), mmap_mode="r")[TEST[0]:TEST[1], 0]
-                  for level, label in ((0.5, "Chronos q0.5"), (0.9, "Chronos q0.9"))}
-    rows = []
-    s = actual.sum()
-    for label, fc in forecasts.items():
-        fc = fc.astype(np.float64)
-        rows.append({"forecast": label, "WAPE": 100 * np.abs(fc - actual).sum() / s,
-                     "under": 100 * np.clip(actual - fc, 0, None).sum() / s,
-                     "over": 100 * np.clip(fc - actual, 0, None).sum() / s})
-    return pd.DataFrame(rows)
-
-
-def style(ax):
-    ax.grid(axis="y", color=GRID, lw=0.6)
-    ax.set_axisbelow(True)
-    for side in ("top", "right"):
-        ax.spines[side].set_visible(False)
-    for side in ("left", "bottom"):
-        ax.spines[side].set_color(MUTED)
-    ax.tick_params(colors=MUTED, labelcolor=TEXT, length=2.5)
-
-
-def delay_title(d: str) -> str:
-    sleep, wake = d.split("/")
-    return "no delays" if d == "0/0" else f"delays {sleep}/{wake} min"
-
-
-def figure(out: Path, delays: list[str], metric: str = "lost", width: float = 3.4, height: float = 2.3) -> None:
-    """
-    The report's figure: the less accurate Chronos forecast makes the better Hypnos controller. (a) Forecast error on
-    SWITCH's test period (next 5 minutes, every directed link), split into under- and over-forecast, of the input of
-    each Hypnos line in (b): the load at t (persistence, what Hypnos alone decides from), Chronos-2 q0.5 and q0.9.
-    (b) Hypnos on the same test period driven by those inputs, against the demand scale, one panel per delay setting
-    (`delays`, sleep/wake minutes): Hypnos alone, with perfect forecasts, with Chronos q0.5 and q0.9, and with perfect
-    lookahead (not run without delays). Writes <out>.pdf (vector, fonts embedded) and <out>.csv (every number
-    plotted). width: inches (3.4 = one IEEE column, 7.0 = full width).
-    """
-    import matplotlib
-
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-
-    args = argparse.Namespace(delays=delays, metric=metric, width=width, height=height, out=out)
-
-    plt.rcParams.update({"font.family": "serif", "font.serif": ["STIXGeneral", "Times New Roman", "DejaVu Serif"],
-                         "mathtext.fontset": "stix", "font.size": 8, "axes.labelsize": 8, "axes.titlesize": 8,
-                         "xtick.labelsize": 7, "ytick.labelsize": 7, "legend.fontsize": 7,
-                         "pdf.fonttype": 42, "ps.fonttype": 42, "text.color": TEXT, "axes.labelcolor": TEXT})
-
-    err = forecast_error()
-    h = hypnos()
-    column, label = FIGURE_METRICS[args.metric]
-    unknown = set(args.delays) - set(h.delays)
-    if unknown:
-        raise SystemExit(f"no Hypnos runs for delays {sorted(unknown)}; have {sorted(set(h.delays))}")
-
-    n = len(args.delays)
-    fig, axes = plt.subplots(1, 1 + n, figsize=(args.width, args.height),
-                             gridspec_kw={"width_ratios": [0.85 if n == 1 else 1.15] + [1.6] * n})
-    records = []
-
-    # (a) forecast error: grouped bars, colour = the Hypnos line in (b) that the forecast drives
-    ax = axes[0]
-    groups = ["WAPE", "under", "over"]
-    bar_colours = {"Load at $t$": MUTED, "Chronos q0.5": Q50, "Chronos q0.9": Q90}
-    x, w = np.arange(len(groups)), 0.27
-    for i, (fc, colour) in enumerate(bar_colours.items()):
-        vals = err.set_index("forecast").loc[fc, groups].to_numpy()
-        bars = ax.bar(x + (i - 1) * w, vals, w, color=colour, edgecolor="white", linewidth=0.6, label=fc)
-        for b, v in zip(bars, vals):
-            ax.text(b.get_x() + b.get_width() / 2, v + 0.4, f"{v:.0f}", ha="center", va="bottom", fontsize=5.5,
-                    color=TEXT)
-        records += [{"panel": "forecast error", "series": fc, "x": g, "value": v} for g, v in zip(groups, vals)]
-    ax.set_xticks(x, ["Total", "Under", "Over"])
-    ax.set_ylabel("Forecast error (% of traffic)")
-    ax.set_ylim(0, err[groups].to_numpy().max() * 1.75)  # headroom for the legend
-    ax.set_title("(a) Forecast, next 5 min", loc="left")
-    ax.legend(frameon=False, loc="upper left", ncol=1, handlelength=1, labelspacing=0.25, borderaxespad=0.1,
-              fontsize=6.5)
-    style(ax)
-
-    # (b) Hypnos per input against the demand scale, one panel per delay setting
-    for k, (ax, d) in enumerate(zip(axes[1:], args.delays)):
-        sub = h[h.delays == d]
-        for controller, name, st in LINES:
-            s = sub[sub.controller == controller].sort_values("scale")
-            if s.empty:
-                continue
-            cross = st["marker"] == "x"  # a cross has no face: drawn in the line colour, not with a white edge
-            ax.plot(s.scale, s[column], label=name, color=st["color"], marker=st["marker"], ms=3.5 if cross else 4,
-                    mew=1.0 if cross else 0.6, mec=st["color"] if cross else "white", ls=st.get("ls", "-"),
-                    lw=st["lw"], zorder=st["zorder"], clip_on=False)
-            records += [{"panel": f"Hypnos {d}", "series": name, "x": sc, "value": v}
-                        for sc, v in zip(s.scale, s[column])]
-        scales = sorted(sub.scale.unique())
-        ax.set_xticks(scales, [f"×{v:g}" for v in scales])
-        ax.set_xlabel("Demand scale")
-        if k == 0:
-            ax.set_ylabel(label)
-        letter = "b" if n == 1 else f"b{k + 1}"
-        ax.set_title(f"({letter}) Hypnos, {delay_title(d)}", loc="left")
-        style(ax)
-
-    if args.metric != "reward":  # one y-range across the delay panels, so they compare at a glance
-        top = max(ax.get_ylim()[1] for ax in axes[1:])
-        for ax in axes[1:]:
-            ax.set_ylim(0, top)
-
-    handles, labels = axes[-1].get_legend_handles_labels()
-    for ax in axes[1:-1]:  # a panel without perfect lookahead (0/0) may come last; take every label once
-        for hd, lb in zip(*ax.get_legend_handles_labels()):
-            if lb not in labels:
-                handles.append(hd), labels.append(lb)
-    order = [name for _, name, _ in LINES if name in labels]
-    handles = [handles[labels.index(o)] for o in order]
-    fig.legend(handles, order, loc="lower center", ncol=3 if n == 1 else 5, frameon=False, handlelength=2.2,
-               columnspacing=1.0, bbox_to_anchor=(0.5, 0))
-    fig.tight_layout(rect=(0, 0.17 if n == 1 else 0.1, 1, 1), w_pad=1.0)
-
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(args.out.with_suffix(".pdf"), bbox_inches="tight", pad_inches=0.02)
-    pd.DataFrame(records).to_csv(args.out.with_suffix(".csv"), index=False)
-    plt.close(fig)
-    print(f"wrote {args.out.with_suffix('.pdf').relative_to(ROOT)} and .csv")
-
-
-
-# --------------------------------------------------------------------------------------- the appendix figures
-
-# The look of the report's main-text figures: STIX serif at 6.5 pt (titles 7 pt), the plotted quantity in grey above
-# the axes instead of a rotated y label, a hairline grid, and one colour per controller or forecast input, the same in
-# every figure (Hypnos alone grey, Chronos q0.9 blue, Chronos q0.5 ochre, perfect forecasts lavender, PPO teal).
+# The look of every report figure (main text and appendix): STIX serif at 6.5 pt (titles 7 pt), the plotted quantity
+# in grey above the axes instead of a rotated y label, a hairline grid, and one colour per controller or forecast
+# input, the same in every figure (Hypnos alone grey, Chronos q0.9 blue, Chronos q0.5 ochre, perfect forecasts
+# lavender, PPO teal). The five colours were checked together with the dataviz palette validator: distinct for
+# red-green and blue-yellow colour weakness, >= 3:1 contrast on white; markers and dashes separate them as well.
 INK, AXIS, HAIR = "#191919", "#7a7a7a", "#cccccc"
 C_HYPNOS, C_Q90, C_Q50, C_ORACLE, C_PPO = "#4d4d4d", "#2c6fb0", "#c27a26", "#9d82c9", "#2a9d7f"
+C_TRAFFIC, C_LABEL = "#1f3b57", "#444444"  # the one series of the traffic figure; in-plot labels
+BANDS = {"break": "#e8e8e8", "exams": "#f6e3c8", "lectures": "#d9e6f2"}  # pale calendar phases
+COLUMN, WIDE = 3.5, 7.16  # inches: one IEEE column, both columns
 APPENDIX_RC = {"font.family": "serif", "font.serif": ["STIXGeneral", "Times New Roman", "DejaVu Serif"],
                "mathtext.fontset": "stix", "font.size": 6.5, "axes.titlesize": 7, "axes.labelsize": 7,
                "xtick.labelsize": 6.5, "ytick.labelsize": 6.5, "legend.fontsize": 6.5, "pdf.fonttype": 42,
@@ -814,6 +668,275 @@ def _panel(ax, title: str | None = None, quantity: str | None = None, grid: str 
     if title:
         ax.annotate(title, (0, 1), xycoords="axes fraction", xytext=(dx, y), textcoords="offset points",
                     ha="left", va="bottom", color=INK, fontsize=7)
+
+
+def _save(fig, out: Path, records: list[dict] | pd.DataFrame, plt) -> None:
+    """<out>.pdf (vector, fonts embedded, for LaTeX), <out>.png (preview) and <out>.csv (every number plotted)."""
+    out.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out.with_suffix(".pdf"), bbox_inches="tight", pad_inches=0.02)
+    fig.savefig(out.with_suffix(".png"), bbox_inches="tight", pad_inches=0.02, dpi=220)
+    (records if isinstance(records, pd.DataFrame) else pd.DataFrame(records)).to_csv(out.with_suffix(".csv"),
+                                                                                     index=False)
+    plt.close(fig)
+    print(f"wrote {out.with_suffix('.pdf').relative_to(ROOT)} and .png, .csv")
+
+
+def _pyplot():
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    return plt
+
+
+def delay_title(d: str) -> str:
+    sleep, wake = d.split("/")
+    return "no delays" if d == "0/0" else f"delays {sleep}/{wake} min"
+
+
+# ----------------------------------------------------------------------------------------- main-text figures
+
+def traffic_figure(out: Path, width: float = COLUMN, height: float = 1.6) -> None:
+    """
+    The dataset figure: total SWITCH traffic (hourly mean of the sum over every directed link) with the ETH calendar
+    shaded (winter break, exams, lectures; the weekend between exams and lectures stays white). Reads
+    data/isp/switch_loads.parquet.
+    """
+    plt = _pyplot()
+    loads = pd.read_parquet(ROOT / "data/isp/switch_loads.parquet")
+    total = loads.sum(axis=1).iloc[:-1]  # the last step is 0 (end of the data)
+    total.index = total.index.tz_convert("Europe/Zurich").tz_localize(None)
+    hourly = total.resample("1h").mean()
+    phases = [("break", "2023-12-29", "2024-01-15"), ("exams", "2024-01-15", "2024-02-17"),
+              ("lectures", "2024-02-19", "2024-03-14")]
+    import matplotlib.dates as mdates
+
+    with plt.rc_context(APPENDIX_RC):
+        fig, ax = plt.subplots(figsize=(width, height))
+        for label, start, end in phases:
+            start, end = pd.Timestamp(start), pd.Timestamp(end)
+            ax.axvspan(start, end, color=BANDS[label], lw=0)
+            ax.text(start + (end - start) / 2, 1080, label, ha="center", va="top", color=C_LABEL)
+        ax.plot(hourly.index, hourly, lw=0.6, color=C_TRAFFIC)
+        ax.set_ylim(0, 1100)
+        ax.set_xlim(hourly.index[0], hourly.index[-1])
+        ax.xaxis.set_major_formatter(mdates.DateFormatter("%d %b"))
+        _panel(ax, quantity="Total traffic (Gbit/s)")
+        _save(fig, out, hourly.rename("traffic_gbps").rename_axis("hour").reset_index(), plt)
+
+
+FIGURE_METRICS = {"lost": ("lost_pct", "Traffic lost (%)"), "reward": ("reward", "Reward per step"),
+                  "asleep": ("asleep", "Links asleep (%)")}
+LINES = [  # (controller in the Hypnos evaluations, legend label, style)
+    ("Hypnos, Chronos q0.9 forecasts", "Hypnos + Chronos q0.9", dict(color=C_Q90, marker="o", lw=2.0, zorder=5)),
+    ("Hypnos, Chronos q0.5 forecasts", "Hypnos + Chronos q0.5", dict(color=C_Q50, marker="s", lw=1.5, zorder=4)),
+    ("Hypnos, oracle forecasts", "Hypnos + perfect forecast", dict(color=C_ORACLE, marker="^", lw=1.5, zorder=3)),
+    # the two references are drawn thin and on top, so they stay visible where they coincide with a forecast line
+    # (Hypnos alone with q0.5, perfect lookahead with q0.9)
+    ("Hypnos", "Hypnos alone", dict(color=C_HYPNOS, marker="x", lw=1.0, zorder=4.5)),
+    ("Hypnos, perfect lookahead", "Perfect lookahead", dict(color=INK, marker=None, lw=0.9, ls="--", zorder=6)),
+]
+
+
+def forecast_error() -> pd.DataFrame:
+    """Under / over / total error (% of actual traffic) of the next-5-minute forecast on the test period: persistence
+    (the load at t, row t - 1 of the oracle file, whose row t holds t + 1), the q0.5 file and the q0.9 file."""
+    oracle = np.load(ORACLE, mmap_mode="r")
+    actual = oracle[TEST[0]:TEST[1], 0].astype(np.float64)
+    forecasts = {"Load at $t$": oracle[TEST[0] - 1:TEST[1] - 1, 0]}
+    forecasts |= {label: np.load(chronos_file("5min", level), mmap_mode="r")[TEST[0]:TEST[1], 0]
+                  for level, label in ((0.5, "Chronos q0.5"), (0.9, "Chronos q0.9"))}
+    rows = []
+    s = actual.sum()
+    for label, fc in forecasts.items():
+        fc = fc.astype(np.float64)
+        rows.append({"forecast": label, "WAPE": 100 * np.abs(fc - actual).sum() / s,
+                     "under": 100 * np.clip(actual - fc, 0, None).sum() / s,
+                     "over": 100 * np.clip(fc - actual, 0, None).sum() / s})
+    return pd.DataFrame(rows)
+
+
+def figure(out: Path, delays: list[str], metric: str = "lost", width: float = COLUMN, height: float = 2.3) -> None:
+    """
+    The report's first figure: the less accurate Chronos forecast makes the better Hypnos controller. (a) Forecast
+    error on SWITCH's test period (next 5 minutes, every directed link), split into under- and over-forecast, of the
+    input of each Hypnos line in (b): the load at t (persistence, what Hypnos alone decides from), Chronos-2 q0.5 and
+    q0.9. (b) Hypnos on the same test period driven by those inputs, against the traffic scale, one panel per delay
+    setting (`delays`, sleep/wake minutes): Hypnos alone, with perfect forecasts, with Chronos q0.5 and q0.9, and
+    with perfect lookahead (not run without delays).
+    """
+    plt = _pyplot()
+    err = forecast_error()
+    h = hypnos()
+    column, label = FIGURE_METRICS[metric]
+    unknown = set(delays) - set(h.delays)
+    if unknown:
+        raise SystemExit(f"no Hypnos runs for delays {sorted(unknown)}; have {sorted(set(h.delays))}")
+
+    n = len(delays)
+    with plt.rc_context(APPENDIX_RC):
+        fig, axes = plt.subplots(1, 1 + n, figsize=(width, height),
+                                 gridspec_kw={"width_ratios": [0.85 if n == 1 else 1.15] + [1.6] * n})
+        records = []
+
+        # (a) forecast error: grouped bars, colour = the Hypnos line in (b) that the forecast drives
+        ax = axes[0]
+        groups = ["WAPE", "under", "over"]
+        bar_colours = {"Load at $t$": C_HYPNOS, "Chronos q0.5": C_Q50, "Chronos q0.9": C_Q90}
+        x, w = np.arange(len(groups)), 0.27
+        for i, (fc, colour) in enumerate(bar_colours.items()):
+            vals = err.set_index("forecast").loc[fc, groups].to_numpy()
+            bars = ax.bar(x + (i - 1) * w, vals, w, color=colour, edgecolor="white", linewidth=0.6, label=fc)
+            for b, v in zip(bars, vals):
+                ax.text(b.get_x() + b.get_width() / 2, v + 0.4, f"{v:.0f}", ha="center", va="bottom", fontsize=5.5,
+                        color=C_LABEL)
+            records += [{"panel": "forecast error", "series": fc, "x": g, "value": v} for g, v in zip(groups, vals)]
+        ax.set_xticks(x, ["Total", "Under", "Over"])
+        ax.set_ylim(0, err[groups].to_numpy().max() * 1.75)  # headroom for the legend
+        ax.legend(frameon=False, loc="upper left", ncol=1, handlelength=1, labelspacing=0.25, borderaxespad=0.1)
+        _panel(ax, "(a) Forecast, next 5 min", "Error (% of traffic)")
+
+        # (b) Hypnos per input against the traffic scale, one panel per delay setting
+        for k, (ax, d) in enumerate(zip(axes[1:], delays)):
+            sub = h[h.delays == d]
+            for controller, name, st in LINES:
+                s = sub[sub.controller == controller].sort_values("scale")
+                if s.empty:
+                    continue
+                cross = st["marker"] == "x"  # a cross has no face: drawn in the line colour, not with a white edge
+                ax.plot(s.scale, s[column], label=name, color=st["color"], marker=st["marker"],
+                        ms=3.5 if cross else 4, mew=1.0 if cross else 0.6, mec=st["color"] if cross else "white",
+                        ls=st.get("ls", "-"), lw=st["lw"], zorder=st["zorder"], clip_on=False)
+                records += [{"panel": f"Hypnos {d}", "series": name, "x": sc, "value": v}
+                            for sc, v in zip(s.scale, s[column])]
+            scales = sorted(sub.scale.unique())
+            ax.set_xticks(scales, [f"×{v:g}" for v in scales])
+            ax.set_xlabel("Traffic scale")
+            letter = "b" if n == 1 else f"b{k + 1}"
+            _panel(ax, f"({letter}) Hypnos, {delay_title(d)}", label)
+
+        if metric != "reward":  # one y-range across the delay panels, so they compare at a glance
+            top = max(ax.get_ylim()[1] for ax in axes[1:])
+            for ax in axes[1:]:
+                ax.set_ylim(0, top)
+
+        handles, labels = axes[-1].get_legend_handles_labels()
+        for ax in axes[1:-1]:  # a panel without perfect lookahead (0/0) may come last; take every label once
+            for hd, lb in zip(*ax.get_legend_handles_labels()):
+                if lb not in labels:
+                    handles.append(hd), labels.append(lb)
+        order = [name for _, name, _ in LINES if name in labels]
+        handles = [handles[labels.index(o)] for o in order]
+        fig.legend(handles, order, loc="lower center", ncol=3 if n == 1 else 5, frameon=False, handlelength=2.2,
+                   columnspacing=1.0, bbox_to_anchor=(0.5, 0))
+        fig.tight_layout(rect=(0, 0.17 if n == 1 else 0.1, 1, 1), w_pad=1.0)
+        _save(fig, out, records, plt)
+
+
+def _main_grid(f: pd.DataFrame) -> pd.DataFrame:
+    """Medians per (delays, scale) of all `main` runs with the 64×64 MLP, every forecast input and seed pooled
+    (RESULTS.md section 5)."""
+    cols = [f"{k}_{m}" for k in ("hyp", "bc", "ppo") for m in ("asleep", "lost", "sw")]
+    return f[f.group == "main"].groupby(["delays", "scale"])[cols].median()
+
+
+def controllers_figure(out: Path, scale: float = 2.0, width: float = COLUMN, height: float = 2.2) -> None:
+    """
+    Every controller at one traffic scale: traffic lost on the test period per sleep/wake delay setting, for Hypnos
+    alone, Hypnos + Chronos q0.9, perfect lookahead (not run without delays), the clone of Hypnos and PPO fine-tuned
+    from it (clone and PPO: medians of section 5).
+    """
+    plt = _pyplot()
+    h = hypnos()
+    h = h[h.scale == scale].pivot(index="delays", columns="controller", values="lost_pct")
+    g = _main_grid(load().query("done")).xs(scale, level="scale")
+    df = pd.DataFrame({"Hypnos alone": h["Hypnos"], "Hypnos + Chronos q0.9": h["Hypnos, Chronos q0.9 forecasts"],
+                       "Perfect lookahead": h["Hypnos, perfect lookahead"], "Clone of Hypnos": g.bc_lost,
+                       "PPO": g.ppo_lost}).loc[DELAY_ORDER]
+    series = [  # the clone is hatched grey: a copy of Hypnos
+        ("Hypnos alone", dict(color=C_HYPNOS)),
+        ("Hypnos + Chronos q0.9", dict(color=C_Q90)),
+        ("Perfect lookahead", dict(color="white", edgecolor=INK, linewidth=0.6)),
+        ("Clone of Hypnos", dict(color="white", edgecolor=C_HYPNOS, hatch="//////", linewidth=0.6)),
+        ("PPO", dict(color=C_PPO)),
+    ]
+    with plt.rc_context(APPENDIX_RC):
+        fig, ax = plt.subplots(figsize=(width, height))
+        x = np.arange(len(df))
+        w = 0.84 / len(series)
+        for i, (label, st) in enumerate(series):
+            vals = df[label].to_numpy()
+            ok = ~np.isnan(vals)  # no perfect lookahead without delays
+            ax.bar(x[ok] + (i - (len(series) - 1) / 2) * w, vals[ok], w, label=label, **st)
+        ax.set_xticks(x, df.index)
+        ax.set_xlabel("Sleep / wake delay (min)")
+        ax.set_xlim(-0.55, len(df) - 0.45)
+        _panel(ax, f"Traffic scale ×{scale:g}", "Traffic lost (%)")
+        ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.28), ncol=3, frameon=False, handlelength=1.2,
+                  columnspacing=1.0)
+        _save(fig, out, df.rename_axis("delays").reset_index(), plt)
+
+
+def ppo_figure(out: Path, scale: float = 2.0, width: float = COLUMN, height: float = 2.3) -> None:
+    """
+    What PPO trades. (a) Links asleep against traffic lost, one point per delay setting and traffic scale, for
+    Hypnos alone, Hypnos + Chronos q0.9 and PPO. (b) Link state changes on the test period per delay setting at one
+    traffic scale (log scale), for Hypnos alone, its clone and PPO (clone and PPO: medians of section 5).
+    """
+    plt = _pyplot()
+    from matplotlib.ticker import LogLocator, NullFormatter
+
+    g = _main_grid(load().query("done"))
+    h = hypnos()
+    q9 = h[h.controller == "Hypnos, Chronos q0.9 forecasts"]
+    with plt.rc_context(APPENDIX_RC):
+        fig, (ax_a, ax_b) = plt.subplots(1, 2, figsize=(width, height), gridspec_kw={"width_ratios": [1, 1.45]})
+        records = []
+
+        # (a) trade-off: one point per (delays, scale)
+        points = [
+            ("Hypnos alone", g.hyp_asleep, g.hyp_lost, dict(color=C_HYPNOS, marker="x", s=12, linewidths=0.8)),
+            ("Hypnos + Chronos q0.9", q9.asleep, q9.lost_pct,
+             dict(color=C_Q90, marker="o", s=10, edgecolors="white", linewidths=0.4)),
+            ("PPO", g.ppo_asleep, g.ppo_lost, dict(color=C_PPO, marker="^", s=13, edgecolors="white", linewidths=0.4)),
+        ]
+        for label, xs, ys, st in points:
+            ax_a.scatter(xs, ys, label=label, zorder=3, clip_on=False, **st)
+            records += [{"panel": "a", "series": label, "asleep %": a, "lost %": b} for a, b in zip(xs, ys)]
+        ax_a.set_xlabel("Links asleep (%)")
+        ax_a.set_ylim(0, None)
+        _panel(ax_a, "(a) Sleep vs. loss", "Traffic lost (%)", grid="both")
+
+        # (b) link state changes, log scale
+        s = g.xs(scale, level="scale").loc[DELAY_ORDER]
+        bars = [("Hypnos alone", "hyp_sw", dict(color=C_HYPNOS)),
+                ("Clone of Hypnos", "bc_sw", dict(color="white", edgecolor=C_HYPNOS, hatch="//////", linewidth=0.6)),
+                ("PPO", "ppo_sw", dict(color=C_PPO))]
+        x = np.arange(len(s))
+        w = 0.8 / len(bars)
+        for i, (label, col, st) in enumerate(bars):
+            ax_b.bar(x + (i - 1) * w, s[col], w, label=label if label == "Clone of Hypnos" else None, **st)
+            records += [{"panel": "b", "series": label, "delays": d, "switches": v} for d, v in s[col].items()]
+        ax_b.set_yscale("log")
+        ax_b.set_ylim(100, 50000)
+        ax_b.yaxis.set_minor_locator(LogLocator(subs="auto"))
+        ax_b.yaxis.set_minor_formatter(NullFormatter())
+        ax_b.set_xticks(x, s.index, fontsize=5.3)
+        ax_b.set_xlabel("Sleep / wake delay (min)")
+        _panel(ax_b, f"(b) Stability, ×{scale:g}", "Link state changes")
+
+        handles, labels = ax_a.get_legend_handles_labels()
+        hb, lb = ax_b.get_legend_handles_labels()
+        order = ["Hypnos alone", "Hypnos + Chronos q0.9", "Clone of Hypnos", "PPO"]
+        handles, labels = handles + hb, labels + lb
+        fig.legend([handles[labels.index(o)] for o in order], order, loc="lower center", ncol=4, frameon=False,
+                   handlelength=1.2, columnspacing=0.9, bbox_to_anchor=(0.5, 0))
+        fig.tight_layout(rect=(0, 0.08, 1, 1), w_pad=1.2)
+        _save(fig, out, records, plt)
+
+
+# --------------------------------------------------------------------------------------- the appendix figures
 
 
 def _p(x: pd.Series) -> str:
@@ -1104,8 +1227,12 @@ def appendix_figures(out: Path = OUT) -> None:
 
 def main() -> None:
     report()
+    traffic_figure(OUT / "fig_traffic")
     figure(OUT / "forecast_decision", ["10/60"])  # one column
-    figure(OUT / "forecast_decision_wide", ["0/0", "10/15", "10/60"], width=7.0)  # full width
+    figure(OUT / "forecast_decision_5-10", ["5/10"])
+    figure(OUT / "forecast_decision_wide", ["0/0", "10/15", "10/60"], width=WIDE)  # full width
+    controllers_figure(OUT / "controllers")
+    ppo_figure(OUT / "ppo")
     appendix_figures()
 
 
